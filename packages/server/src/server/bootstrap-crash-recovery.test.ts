@@ -382,15 +382,17 @@ test.each([
     } finally {
       try {
         await closeRecoveryFixture(daemon, paseoHomeRoot, agentCwd, () => {
-          const { submissions, commands } = getGitCommandMetrics();
+          const { submissions, commands, pending, active: activeCommands } = getGitCommandMetrics();
           const usesAgentCwd = ({ cwd }: { cwd: string }) => path.relative(agentCwd, cwd) === "";
           const submitted = submissions.filter(usesAgentCwd).length;
           const exited = commands.filter(usesAgentCwd).length;
           if (process.platform === "win32") {
             console.info(
-              "Crash recovery shutdown Git commands in working directory: %d/%d exited",
+              "Crash recovery shutdown Git commands in working directory: %d/%d exited; scheduler: %d queued, %d active",
               exited,
               submitted,
+              pending,
+              activeCommands,
             );
           }
           expect(submitted).toBeGreaterThan(0);
