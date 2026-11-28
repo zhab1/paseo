@@ -494,7 +494,12 @@ async function seedWholeTurnHistory() {
 }
 
 /** Read every command across the scroll window, without requiring offscreen rows to mount. */
-async function expectExpandedCommandsReadable(page: Page, count: number) {
+async function expectExpandedCommandsReadable(
+  page: Page,
+  count: number,
+  direction: "up" | "down" = "down",
+) {
+  const scrollStep = direction === "up" ? -300 : 300;
   const timeline = page.getByTestId("agent-chat-scroll");
   const commands = new Set<number>();
   await timeline.hover();
@@ -508,7 +513,7 @@ async function expectExpandedCommandsReadable(page: Page, count: number) {
       if (command) commands.add(Number(command[1]));
     }
     if (commands.size < count) {
-      await page.mouse.wheel(0, 300);
+      await page.mouse.wheel(0, scrollStep);
       await waitForTimelineGeometryToSettle(page);
     }
   }
@@ -625,7 +630,7 @@ test("loads complete long turns and preserves expansion while revealing older hi
     history.releasePage(initialPages + 1);
     await expectTimelinePromptVisible(page, "Short 4: emit 1 coalesced agent stream updates");
     await page.getByTestId("scroll-to-bottom-button").click();
-    await expectExpandedCommandsReadable(page, 120);
+    await expectExpandedCommandsReadable(page, 120, "up");
     history.expectNoRepeatedEntries();
     await returnToExpandedSummary(page, latest);
     await latest.click();

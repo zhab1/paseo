@@ -482,7 +482,7 @@ test.describe("Workspace archive undo", () => {
     await expect(workspaceRow(page, worktree.workspaceId)).toBeVisible();
   });
 
-  test("unarchiving a workspace with archived agents skips archived-callout and loading flashes", async ({
+  test("workspace recovery leaves chats archived and explicit chat unarchive reveals the loaded history", async ({
     page,
   }) => {
     const seedClient = await connectSeedClient();
@@ -532,21 +532,44 @@ test.describe("Workspace archive undo", () => {
       await page.setViewportSize(desktopViewport);
       await expect(page.getByTestId("workspace-recovery-action")).toBeVisible();
 
+      const archivedAt = await Promise.all([
+        fetchAgentArchivedAt(seedClient, agent1.id),
+        fetchAgentArchivedAt(seedClient, agent2.id),
+      ]);
+      await page.getByTestId("workspace-recovery-action").click();
+      await expect(page.getByTestId("workspace-recovery-action")).toBeHidden();
+      const agentUnarchive = page
+        .getByTestId("agent-archived-callout")
+        .getByRole("button", { name: "Unarchive", exact: true });
+      await expect(agentUnarchive).toBeVisible({ timeout: 30_000 });
+      await expect(page.getByRole("textbox", { name: "Message agent..." })).toHaveCount(0);
+      expect(
+        await Promise.all([
+          fetchAgentArchivedAt(seedClient, agent1.id),
+          fetchAgentArchivedAt(seedClient, agent2.id),
+        ]),
+      ).toEqual(archivedAt);
+
+      // Explicitly unarchive the companion so the selected chat reveals two tabs.
+      await seedClient.refreshAgent(agent2.id);
+      await expect.poll(() => fetchAgentArchivedAt(seedClient, agent2.id)).toBeNull();
+      await expect(agentUnarchive).toBeVisible();
+
       await page.evaluate(() => {
         const win = window as unknown as Record<string, unknown>;
-        const recoveryButton = document.querySelector('[data-testid="workspace-recovery-action"]');
         const seen = {
           archivedCallout: false,
           agentLoading: false,
           agentInitialFill: false,
           updatingToast: false,
-          recoveryButtonRemounted: false,
+          workspaceRecoveryReturned: false,
           firstRevealedTabsCount: -1,
           firstRevealedRowCount: -1,
           firstRevealedStreamOpacity: -1,
           firstRevealedDistanceFromBottom: -1,
         };
         let running = true;
+        let archivedCalloutClosed = false;
         const isVisible = (el: Element | null) => {
           if (!el || !(el instanceof HTMLElement)) return false;
           const rect = el.getBoundingClientRect();
@@ -556,19 +579,15 @@ test.describe("Workspace archive undo", () => {
         };
         const tick = () => {
           if (!running) return;
-          const currentRecoveryButton = document.querySelector(
-            '[data-testid="workspace-recovery-action"]',
+          if (isVisible(document.querySelector('[data-testid="workspace-recovery-action"]'))) {
+            seen.workspaceRecoveryReturned = true;
+          }
+          const archivedCallout = isVisible(
+            document.querySelector('[data-testid="agent-archived-callout"]'),
           );
-          if (currentRecoveryButton && recoveryButton && currentRecoveryButton !== recoveryButton) {
-            seen.recoveryButtonRemounted = true;
-          }
-          if (
-            Array.from(document.querySelectorAll('[data-testid="agent-archived-callout"]')).some(
-              isVisible,
-            )
-          ) {
-            seen.archivedCallout = true;
-          }
+          // Its initial presence is required. A flash is its return after disappearing.
+          if (!archivedCallout) archivedCalloutClosed = true;
+          if (archivedCalloutClosed && archivedCallout) seen.archivedCallout = true;
           if (
             Array.from(document.querySelectorAll('[data-testid="agent-loading"]')).some(isVisible)
           ) {
@@ -621,7 +640,7 @@ test.describe("Workspace archive undo", () => {
         requestAnimationFrame(tick);
       });
 
-      await page.getByTestId("workspace-recovery-action").click();
+      await agentUnarchive.click();
       await expect(page.getByRole("textbox", { name: "Message agent..." })).toBeEditable({
         timeout: 30_000,
       });
@@ -635,7 +654,7 @@ test.describe("Workspace archive undo", () => {
             agentLoading: boolean;
             agentInitialFill: boolean;
             updatingToast: boolean;
-            recoveryButtonRemounted: boolean;
+            workspaceRecoveryReturned: boolean;
             firstRevealedTabsCount: number;
             firstRevealedRowCount: number;
             firstRevealedStreamOpacity: number;
@@ -650,7 +669,7 @@ test.describe("Workspace archive undo", () => {
         agentLoading: seen?.agentLoading,
         agentInitialFill: seen?.agentInitialFill,
         updatingToast: seen?.updatingToast,
-        recoveryButtonRemounted: seen?.recoveryButtonRemounted,
+        workspaceRecoveryReturned: seen?.workspaceRecoveryReturned,
         firstRevealedTabsCount: seen?.firstRevealedTabsCount,
         firstRevealedStreamOpacity: seen?.firstRevealedStreamOpacity,
       }).toEqual({
@@ -658,7 +677,7 @@ test.describe("Workspace archive undo", () => {
         agentLoading: false,
         agentInitialFill: false,
         updatingToast: false,
-        recoveryButtonRemounted: false,
+        workspaceRecoveryReturned: false,
         firstRevealedTabsCount: 2,
         firstRevealedStreamOpacity: 1,
       });
