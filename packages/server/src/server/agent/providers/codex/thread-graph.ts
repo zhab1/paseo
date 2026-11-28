@@ -14,7 +14,7 @@ export function readCodexDescendantIds(
     typeof sqliteHome !== "string" ||
     !path.isAbsolute(sqliteHome) ||
     typeof userAgent !== "string" ||
-    !/^[^/]+\/0\.160\.0(?:\s|$)/.test(userAgent)
+    !/^[^/]+\/0\.(?:160\.0|169\.1|172\.0)(?:\s|$)/.test(userAgent)
   ) {
     return null;
   }

@@ -2440,6 +2440,11 @@ async function codexDescendantRoutes(
   return routes;
 }
 
+const CodexLoadedThreadsSchema = z.object({
+  data: z.array(z.string().min(1)),
+  nextCursor: z.string().min(1).nullable().optional(),
+});
+
 async function readCodexLatestTurn(
   client: CodexAppServerClientLike,
   threadId: string,
@@ -2462,6 +2467,21 @@ async function readCodexLatestTurn(
     lastTurnId: nonEmptyString(toObjectRecord(turns[0])?.id) ?? null,
     latestStatus: readCodexHistoricalTurnStatus(turns),
   };
+}
+
+async function codexGoalIsInactive(
+  client: CodexAppServerClientLike,
+  threadId: string,
+  timeoutMs: number,
+): Promise<boolean> {
+  const response = toObjectRecord(await client.request("thread/goal/get", { threadId }, timeoutMs));
+  if (!response || !("goal" in response)) return false;
+  return (
+    response.goal === null ||
+    ["paused", "blocked", "usageLimited", "budgetLimited", "complete"].includes(
+      String(toObjectRecord(response.goal)?.status),
+    )
+  );
 }
 
 function readActiveCodexTurnId(response: unknown): string | null {
@@ -3961,6 +3981,7 @@ export class CodexAppServerAgentSession implements AgentSession {
   private unpairedCompactionNotificationCompletions = 0;
   private unpairedCompactionItemCompletions = 0;
   private connectionState: "disconnected" | "history-ready" | "connected" = "disconnected";
+  private nativeThreadDeferred = false;
   private connectionPromise: Promise<void> | null = null;
   private readonly startupAbort = new AbortController();
   private closed = false;
@@ -4138,6 +4159,7 @@ export class CodexAppServerAgentSession implements AgentSession {
       throw this.createClosedError();
     }
     this.client = client;
+    this.nativeThreadDeferred = false;
     // Resume can emit autonomous commands before connection setup finishes. Their
     // ownership must live for the whole connection, including startup notifications.
     this.background.start({ client, thread: null });
@@ -4172,6 +4194,7 @@ export class CodexAppServerAgentSession implements AgentSession {
 
       if (this.currentThreadId) {
         if (await this.shouldResumeNativeThread()) await this.ensureThreadLoaded();
+        else this.nativeThreadDeferred = true;
         if (this.loadHistoryOnResume && !this.historyRestored) {
           await this.loadPersistedHistory(this.client);
           this.historyRestored = true;
@@ -4185,7 +4208,7 @@ export class CodexAppServerAgentSession implements AgentSession {
       this.connectionState = "connected";
       this.runtimeInitialized = true;
       this.historyRestored = true;
-      this.background.changed(this.currentThreadId);
+      if (!this.nativeThreadDeferred) this.background.changed(this.currentThreadId);
     } catch (error) {
       try {
         if (this.client === client) {
@@ -4216,10 +4239,10 @@ export class CodexAppServerAgentSession implements AgentSession {
     try {
       // This is a fresh app-server. Do not defer a runtime that it already owns,
       // including one with background terminals which require a loaded thread.
-      const loaded = toObjectRecord(
+      const loaded = CodexLoadedThreadsSchema.parse(
         await this.client!.request("thread/loaded/list", {}, remaining()),
       );
-      if (!Array.isArray(loaded?.data) || loaded.data.length) return true;
+      if (loaded.nextCursor || loaded.data.length) return true;
       // Paseo's last saved status can lag an acknowledged native turn/start.
       if (!(await this.savedThreadIsInactive(this.currentThreadId!, remaining))) return true;
       // Completed children do not require restoring the parent's execution context.
@@ -4254,16 +4277,7 @@ export class CodexAppServerAgentSession implements AgentSession {
   private async savedThreadIsInactive(threadId: string, remaining: () => number): Promise<boolean> {
     const turn = await readCodexLatestTurn(this.client!, threadId, remaining());
     if (!turn.latestStatus || turn.latestStatus === "running") return false;
-    const response = toObjectRecord(
-      await this.client!.request("thread/goal/get", { threadId }, remaining()),
-    );
-    if (!response || !("goal" in response)) return false;
-    return (
-      response.goal === null ||
-      ["paused", "blocked", "usageLimited", "budgetLimited", "complete"].includes(
-        String(toObjectRecord(response.goal)?.status),
-      )
-    );
+    return codexGoalIsInactive(this.client!, threadId, remaining());
   }
 
   private async loadResolvedWorkspaceWrite(): Promise<void> {
@@ -4919,6 +4933,8 @@ export class CodexAppServerAgentSession implements AgentSession {
 
   private async ensureThreadLoaded(): Promise<void> {
     if (!this.client || !this.currentThreadId) return;
+    const wasDeferred = this.nativeThreadDeferred;
+    this.nativeThreadDeferred = false;
     const params = this.threadResumeParams(this.currentThreadId);
     try {
       const loaded = toObjectRecord(await this.client.request("thread/loaded/list", {}));
@@ -4961,6 +4977,7 @@ export class CodexAppServerAgentSession implements AgentSession {
       this.client.request.bind(this.client),
       this.supportsInstructionSnapshots,
     );
+    if (wasDeferred) this.background.changed(this.currentThreadId);
   }
 
   private rememberRestoredCollaborationMode(response: unknown): void {
@@ -6160,10 +6177,13 @@ export class CodexAppServerAgentSession implements AgentSession {
     await this.pendingNotifications;
     if (this.connectionState === "history-ready") return true;
     const client = this.client;
-    if (!client || !this.currentThreadId || !this.canReleaseIdleRuntime()) return false;
-    if (!(await this.nativeRuntimeIsIdle(client))) return false;
+    const threadId = this.currentThreadId;
+    if (!client || !threadId || !this.canReleaseIdleRuntime()) return false;
+    if (!(await this.nativeRuntimeIsIdle(client, threadId))) return false;
     // A prompt, permission or notification can arrive during the asynchronous checks.
-    return this.client === client && this.canReleaseIdleRuntime();
+    return (
+      this.client === client && this.currentThreadId === threadId && this.canReleaseIdleRuntime()
+    );
   }
 
   // Remember which turn started a command, so an interrupt ends that turn's commands and
@@ -6361,12 +6381,19 @@ export class CodexAppServerAgentSession implements AgentSession {
     );
   }
 
-  private async nativeRuntimeIsIdle(client: CodexAppServerClient): Promise<boolean> {
+  private async nativeRuntimeIsIdle(
+    client: CodexAppServerClient,
+    rootThreadId: string,
+  ): Promise<boolean> {
     // Children outside the display window can still be doing native work.
-    const loaded = z
-      .object({ data: z.array(z.string()) })
-      .parse(await client.request("thread/loaded/list", {}, 5_000));
-    for (const threadId of new Set([this.currentThreadId, ...loaded.data])) {
+    const loaded = CodexLoadedThreadsSchema.parse(
+      await client.request("thread/loaded/list", {}, 5_000),
+    );
+    if (loaded.nextCursor) return false;
+    // The terminal RPC only works on loaded threads. A server deliberately opened
+    // without a thread can exit once its own complete inventory is empty.
+    if (this.nativeThreadDeferred) return loaded.data.length === 0;
+    for (const threadId of new Set([rootThreadId, ...loaded.data])) {
       const response = toObjectRecord(
         await client.request("thread/read", { threadId, includeTurns: false }, 5_000),
       );
@@ -6378,10 +6405,7 @@ export class CodexAppServerAgentSession implements AgentSession {
           await client.request("thread/backgroundTerminals/list", { threadId, limit: 1 }, 5_000),
         );
       if (terminals.data.length || terminals.nextCursor !== null) return false;
-      if (this.goalsEnabled) {
-        const goal = toObjectRecord(await client.request("thread/goal/get", { threadId }, 5_000));
-        if (toObjectRecord(goal?.goal)?.status === "active") return false;
-      }
+      if (this.goalsEnabled && !(await codexGoalIsInactive(client, threadId, 5_000))) return false;
     }
     return true;
   }

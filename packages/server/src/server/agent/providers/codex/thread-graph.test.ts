@@ -56,6 +56,17 @@ describe("native Codex descendant inventory", () => {
     },
   );
 
+  test.each(["0.169.1", "0.172.0"])("uses the qualified spawn edges on Codex %s", (version) => {
+    graph([
+      ["root", "child"],
+      ["child", "grandchild"],
+    ]);
+    expect(readCodexDescendantIds(home, "root", `codex/${version} (Linux)`)).toEqual([
+      "child",
+      "grandchild",
+    ]);
+  });
+
   test("bounds the whole graph and detects overflow", () => {
     graph(
       Array.from({ length: 101 }, (_, i) => [i === 0 ? "root" : `child-${i - 1}`, `child-${i}`]),
@@ -85,6 +96,8 @@ describe("native Codex descendant inventory", () => {
     "client/0.159.0",
     "client/0.161.0",
     "client/0.160.0-alpha.1",
+    "client/0.172.0-alpha.1",
+    "client/0.172.1",
   ])("does not consult an old database for an unverified native release: %s", (version) => {
     graph([]);
     expect(readCodexDescendantIds(home, "root", version)).toBeNull();
