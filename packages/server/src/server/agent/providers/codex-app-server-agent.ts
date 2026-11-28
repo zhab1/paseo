@@ -5809,11 +5809,9 @@ export class CodexAppServerAgentSession implements AgentSession {
 
   async setMode(modeId: string): Promise<void | AgentProviderNotice> {
     validateCodexMode(modeId);
-    this.currentMode = modeId;
-    this.hasWorkflowModeOverride = true;
-    this.config.modeId = modeId;
     const client = this.client;
     const threadId = this.currentThreadId;
+    let confirmedSettings: Record<string, unknown> | null = null;
     if (client && threadId) {
       if (this.deferNativeResume) await this.ensureThreadLoaded();
       const preset = MODE_PRESETS[modeId];
@@ -5830,29 +5828,49 @@ export class CodexAppServerAgentSession implements AgentSession {
       params.approvalsReviewer = preset.approvalsReviewer;
       try {
         await client.request("thread/settings/update", params);
+        confirmedSettings = params;
       } catch (error) {
         if (!isUnsupportedCodexThreadSettingsUpdate(error)) throw error;
         // COMPAT(codexThreadSettingsUpdate): added in v0.7.0, remove after 2027-03-02
-        // once Codex 0.105 falls below the supported floor.
-        return this.activeForegroundTurnId ? MODE_APPLIES_NEXT_TURN_NOTICE : undefined;
+        // once Codex 0.105 falls below the supported floor. Apply locally for the next turn.
       }
+    }
 
-      const activeChildThreadIds = Array.from(this.subAgentCallsByCallId.values()).flatMap(
-        (state) => (state.toolCall.status === "running" ? Array.from(state.childThreadIds) : []),
-      );
+    this.currentMode = modeId;
+    this.hasWorkflowModeOverride = true;
+    this.config.modeId = modeId;
+    this.cachedRuntimeInfo = null;
+    if (client && confirmedSettings) {
+      const activeChildThreadIds = [
+        ...new Set(
+          Array.from(this.subAgentCallsByCallId.values()).flatMap((state) =>
+            state.toolCall.status === "running" ? Array.from(state.childThreadIds) : [],
+          ),
+        ),
+      ];
       const updates = await Promise.allSettled(
         activeChildThreadIds.map((childThreadId) =>
-          client.request("thread/settings/update", { ...params, threadId: childThreadId }),
+          client.request("thread/settings/update", {
+            ...confirmedSettings,
+            threadId: childThreadId,
+          }),
         ),
       );
-      updates.forEach((result, index) => {
-        if (result.status === "rejected") {
-          this.logger.warn(
-            { err: result.reason, threadId: activeChildThreadIds[index] },
-            "Failed to update a running Codex subagent permission mode",
-          );
-        }
-      });
+      let rejected = 0;
+      for (const [index, result] of updates.entries()) {
+        if (result.status !== "rejected") continue;
+        rejected++;
+        this.logger.warn(
+          { err: result.reason, threadId: activeChildThreadIds[index] },
+          "Failed to update a running Codex subagent permission mode",
+        );
+      }
+      if (rejected > 0) {
+        return {
+          type: "warning",
+          message: `Permission mode updated for this thread. ${rejected} of ${activeChildThreadIds.length} running subagents did not confirm the update.`,
+        };
+      }
     }
     if (this.activeForegroundTurnId) {
       return MODE_APPLIES_NEXT_TURN_NOTICE;
@@ -5888,6 +5906,7 @@ export class CodexAppServerAgentSession implements AgentSession {
   async setThinkingOption(thinkingOptionId: string | null): Promise<void | AgentProviderNotice> {
     this.config.thinkingOptionId = normalizeCodexThinkingOptionId(thinkingOptionId);
     this.refreshResolvedCollaborationMode();
+    this.cachedRuntimeInfo = null;
     if (this.activeForegroundTurnId) {
       return THINKING_APPLIES_NEXT_TURN_NOTICE;
     }
