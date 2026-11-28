@@ -8,6 +8,7 @@ import { randomUUID } from "node:crypto";
 import { readFileSync, rmSync, writeFileSync } from "node:fs";
 import { stat } from "node:fs/promises";
 import { DatabaseSync } from "node:sqlite";
+import { PerformanceObserver, type PerformanceEntry } from "node:perf_hooks";
 import path from "node:path";
 import { TimelineCache } from "./timeline-cache.js";
 import { beforeEach, afterEach, describe, expect, it, vi } from "vitest";
@@ -28,6 +29,45 @@ describe.each(["memory", "disk"])("timeline store (%s)", (backend) => {
     cache = undefined;
   });
   const createStore = () => new InMemoryAgentTimelineStore(cache);
+
+  it("stops materializing a whole-turn candidate once its item bytes exceed the budget", () => {
+    const store = createStore();
+    store.initialize("agent-1");
+    const marker = "large-body-";
+    for (let index = 0; index < 320; index++) {
+      store.append(
+        "agent-1",
+        {
+          type: "assistant_message",
+          messageId: `entry-${index}`,
+          text: marker + "x".repeat(9_000),
+        },
+        { turnId: "long-turn" },
+      );
+    }
+    const itemBytes = vi.fn((item: AgentTimelineItem) => Buffer.byteLength(JSON.stringify(item)));
+    let decoded = 0;
+    const parse = JSON.parse;
+    const parseSpy = vi.spyOn(JSON, "parse").mockImplementation((value: string) => {
+      if (value.includes(marker)) decoded++;
+      return parse(value);
+    });
+    try {
+      const request = { limit: 40, wholeTurns: true, pageBudget: { bytes: 200 * 1024, itemBytes } };
+      const candidate = store.fetch("agent-1", request);
+      expect(candidate.oversizedCandidateCount).toBe(320);
+      expect(candidate.rows).toHaveLength(0);
+      expect(itemBytes.mock.calls.length).toBeLessThanOrEqual(23);
+      if (backend === "disk") expect(decoded).toBe(itemBytes.mock.calls.length);
+      const single = store.fetch("agent-1", {
+        limit: 1,
+        pageBudget: { bytes: 5 * 1024, itemBytes },
+      });
+      expect(single.rows.map((row) => row.seqStart)).toEqual([320]);
+    } finally {
+      parseSpy.mockRestore();
+    }
+  });
 
   it("identifies assistant messages continued from an older page", () => {
     const store = createStore();
@@ -980,6 +1020,15 @@ it.each(["user_message", "assistant_message"] as const)(
     }
     // Generation and its GC are outside the measured request window.
     await new Promise<void>((resolve) => setImmediate(resolve));
+    const gcEntries: PerformanceEntry[] = [];
+    const observer = new PerformanceObserver((list) => gcEntries.push(...list.getEntries()));
+    observer.observe({ entryTypes: ["gc"] });
+    const threadCpuUsage: (previous?: NodeJS.CpuUsage) => NodeJS.CpuUsage = Reflect.get(
+      process,
+      "threadCpuUsage",
+    );
+    const switchesBefore = process.resourceUsage().involuntaryContextSwitches;
+    const cpuBefore = threadCpuUsage();
     const started = performance.now();
     const probe = new Promise<number>((resolve) =>
       setImmediate(() => resolve(performance.now() - started)),
@@ -987,8 +1036,21 @@ it.each(["user_message", "assistant_message"] as const)(
     let page = store.fetch("large", { limit: 200 });
     for (let repeat = 1; repeat < 8; repeat++) page = store.fetch("large", { limit: 200 });
     const duration = performance.now() - started;
+    const cpu = threadCpuUsage(cpuBefore);
+    const involuntarySwitches = process.resourceUsage().involuntaryContextSwitches - switchesBefore;
     const loopGap = await probe;
-    console.info({ duration, loopGap });
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    gcEntries.push(...observer.takeRecords());
+    observer.disconnect();
+    console.info({
+      duration,
+      loopGap,
+      threadCpuMs: (cpu.user + cpu.system) / 1000,
+      involuntarySwitches,
+      gcMs: gcEntries
+        .filter((entry) => entry.startTime >= started && entry.startTime < started + loopGap)
+        .reduce((sum, entry) => sum + entry.duration, 0),
+    });
     expect(page.rows).toHaveLength(200);
     expect(page.startSeq).toBe(99_801);
     expect(page.endSeq).toBe(100_000);

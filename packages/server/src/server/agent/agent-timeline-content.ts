@@ -1,4 +1,6 @@
 import type { AgentTimelineItem } from "./agent-sdk-types.js";
+import type { AgentTimelinePageBudget } from "./agent-timeline-store-types.js";
+import type { ProjectedTimelineRow, TimelineProjectionEntry } from "./timeline-projection.js";
 import type { JsonValue } from "@getpaseo/protocol/agent-types";
 import { PluginIdSchema } from "@getpaseo/protocol/plugin-config";
 
@@ -154,4 +156,26 @@ export function limitAgentTimelineItemContent(item: AgentTimelineItem): AgentTim
   const available = (budget * 15) / 16 - Math.min(size.nodeCost, budget / 2) - markerCost;
   const stringCap = Math.max(SHORT_STRING, findStringCap(size.stringLengths, available));
   return cut(item, 0, { stringCap, remaining: budget }) as AgentTimelineItem;
+}
+
+/**
+ * Stop reading the candidate as soon as its wire payload cannot fit. Reading
+ * one candidate entry is always allowed so a single large entry can progress.
+ */
+export function materializeTimelinePage(
+  source: Iterable<TimelineProjectionEntry>,
+  count: number,
+  budget?: AgentTimelinePageBudget,
+): ProjectedTimelineRow[] | null {
+  const rows: ProjectedTimelineRow[] = [];
+  let bytes = 0;
+  for (const entry of source) {
+    const item = limitAgentTimelineItemContent(entry.item);
+    if (budget && count > 1) {
+      bytes += budget.itemBytes(item);
+      if (bytes > budget.bytes) return null;
+    }
+    rows.push(Object.assign({ seq: entry.seqEnd }, entry, { item }));
+  }
+  return rows;
 }

@@ -18,6 +18,12 @@ export interface AgentTimelineCursor {
 
 export type AgentTimelineFetchDirection = "tail" | "before" | "after";
 
+export interface AgentTimelinePageBudget {
+  bytes: number;
+  /** A lower bound on the bytes the response will spend on this capped item. */
+  itemBytes(item: AgentTimelineItem): number;
+}
+
 export interface AgentTimelineFetchOptions {
   wholeTurns?: boolean;
   direction?: AgentTimelineFetchDirection;
@@ -28,6 +34,7 @@ export interface AgentTimelineFetchOptions {
    * - 0: all rows in the selected window
    */
   limit?: number;
+  pageBudget?: AgentTimelinePageBudget;
 }
 
 export interface AgentTimelineWindow {
@@ -49,6 +56,8 @@ export interface AgentTimelineFetchResult {
   endSeq: number | null;
   rows: ProjectedTimelineRow[];
   priorAssistantMessageIds?: string[];
+  /** The candidate was abandoned before its bodies were materialized. */
+  oversizedCandidateCount?: number;
 }
 
 export interface AgentTimelineStore {

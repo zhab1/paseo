@@ -3261,6 +3261,7 @@ async function createTimelineBudgetFixture(backend: "memory" | "disk", modern = 
     agentManager: {
       waitForAgentClose: async () => {},
       getAgent: () => agent,
+      getLoadedTimelineHead: (id: string) => store.getHead(id),
       fetchTimelinePage: async (id: string, options: AgentTimelineFetchOptions) =>
         store.fetchPage(id, options, { hasOlder: () => false, loadOlder: async () => [] }),
     },
@@ -3694,6 +3695,73 @@ test("timeline byte budget keeps an oversized entry and envelope reachable", asy
     expect(envelope.payload.hasOlder).toBe(true);
   } finally {
     await fixture.close();
+  }
+});
+
+test("a repeated older timeline cursor uses the retry budget until pagination progresses", async () => {
+  const reader = await createTimelineBudgetFixture("disk");
+  const otherClient = await createTimelineBudgetFixture("disk");
+  const clock = vi.spyOn(performance, "now").mockReturnValue(0);
+  const fill = (fixture: typeof reader, epoch: string) => {
+    fixture.store.initialize(fixture.agent.id, { epoch });
+    for (let index = 0; index < 70; index++) {
+      fixture.store.append(
+        fixture.agent.id,
+        { type: "assistant_message", messageId: `reply-${index}`, text: "界".repeat(2_000) },
+        { turnId: "conversation" },
+      );
+    }
+  };
+  const wireBytes = (page: Awaited<ReturnType<typeof reader.fetch>>) =>
+    Buffer.byteLength(JSON.stringify({ type: "session", message: page }));
+  const normal = 200 * 1024;
+  const reduced = 50 * 1024;
+  const options = {
+    direction: "before" as const,
+    cursor: { epoch: "test-epoch", seq: 71 },
+    limit: 40,
+    wholeTurns: true,
+  };
+  try {
+    fill(reader, "test-epoch");
+    fill(otherClient, "test-epoch");
+    const first = await reader.fetch(options);
+    expect(wireBytes(first)).toBeGreaterThan(reduced);
+    expect(wireBytes(first)).toBeLessThanOrEqual(normal);
+    clock.mockReturnValue(100);
+    expect(wireBytes(await otherClient.fetch(options))).toBe(wireBytes(first));
+    const retry = await reader.fetch(options);
+    expect(wireBytes(retry)).toBeLessThanOrEqual(reduced);
+    expect(retry.payload.endCursor?.seq).toBe(70);
+    expect(retry.payload.startCursor!.seq).toBeGreaterThan(first.payload.startCursor!.seq);
+    clock.mockReturnValue(10_200);
+    expect(wireBytes(await reader.fetch(options))).toBe(wireBytes(retry));
+
+    const next = await reader.fetch({ ...options, cursor: retry.payload.startCursor! });
+    expect(wireBytes(next)).toBeGreaterThan(reduced);
+    expect(wireBytes(next)).toBeLessThanOrEqual(normal);
+    expect(next.payload.endCursor?.seq).toBe(retry.payload.startCursor!.seq - 1);
+    expect(wireBytes(await reader.fetch(options))).toBe(wireBytes(first));
+
+    clock.mockReturnValue(20_400);
+    expect(wireBytes(await reader.fetch(options))).toBeLessThanOrEqual(reduced);
+    clock.mockReturnValue(111_000);
+    expect(wireBytes(await reader.fetch(options))).toBe(wireBytes(first));
+
+    clock.mockReturnValue(121_100);
+    expect(wireBytes(await reader.fetch(options))).toBeLessThanOrEqual(reduced);
+    fill(reader, "next-epoch");
+    const head = vi
+      .spyOn(reader.store, "getHead")
+      .mockReturnValueOnce({ epoch: "test-epoch", seq: 70 });
+    const reset = await reader.fetch(options).finally(() => head.mockRestore());
+    expect(reset.payload.staleCursor).toBe(true);
+    expect(wireBytes(reset)).toBeGreaterThan(reduced);
+    const newEpoch = await reader.fetch({ ...options, cursor: { epoch: "next-epoch", seq: 71 } });
+    expect(wireBytes(newEpoch)).toBeGreaterThan(reduced);
+  } finally {
+    clock.mockRestore();
+    await Promise.all([reader.close(), otherClient.close()]);
   }
 });
 
