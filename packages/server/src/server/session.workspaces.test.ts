@@ -3205,10 +3205,12 @@ test("fetch_agent_history_request filters across history and paginates chronolog
   expect(second.payload.pageInfo.hasMore).toBe(false);
 });
 
-function createTimelineBudgetFixture(backend: "memory" | "disk", modern = false) {
+async function createTimelineBudgetFixture(backend: "memory" | "disk", modern = false) {
   const directory = path.join(process.cwd(), ".dev", `timeline-budget-${crypto.randomUUID()}`);
   const cache =
-    backend === "disk" ? new TimelineCache(path.join(directory, "timeline.sqlite")) : undefined;
+    backend === "disk"
+      ? await TimelineCache.create(path.join(directory, "timeline.sqlite"))
+      : undefined;
   const store = new InMemoryAgentTimelineStore(cache);
   const agent = {
     ...makeManagedAgent({
@@ -3264,7 +3266,7 @@ function createTimelineBudgetFixture(backend: "memory" | "disk", modern = false)
 test.each(["memory", "disk"] as const)(
   "timeline byte budget preserves whole turns and complete backward/forward access (%s)",
   async (backend) => {
-    const fixture = createTimelineBudgetFixture(backend);
+    const fixture = await createTimelineBudgetFixture(backend);
     const { store, agent } = fixture;
     try {
       const append = (index: number, text: string, turnId: string) =>
@@ -3472,7 +3474,7 @@ test.each(["memory", "disk"] as const)(
 test.each(["memory", "disk"] as const)(
   "timeline byte budget fills conversation pages without a linear scan (%s)",
   async (backend) => {
-    const fixture = createTimelineBudgetFixture(backend);
+    const fixture = await createTimelineBudgetFixture(backend);
     try {
       for (let index = 0; index < 45; index++) {
         let item: Parameters<typeof fixture.store.append>[1];
@@ -3531,7 +3533,7 @@ test.each(["memory", "disk"] as const)(
 test.each(["memory", "disk"] as const)(
   "timeline byte budget retains overlapping tool coverage (%s)",
   async (backend) => {
-    const fixture = createTimelineBudgetFixture(backend);
+    const fixture = await createTimelineBudgetFixture(backend);
     const { store, agent } = fixture;
     try {
       agent.persistence = {
@@ -3605,7 +3607,7 @@ test.each(["memory", "disk"] as const)(
 );
 
 test("timeline byte budget keeps an oversized entry and envelope reachable", async () => {
-  const fixture = createTimelineBudgetFixture("disk");
+  const fixture = await createTimelineBudgetFixture("disk");
   try {
     fixture.agent.persistence = {
       provider: "codex",
@@ -3663,7 +3665,7 @@ test("timeline byte budget keeps an oversized entry and envelope reachable", asy
 });
 
 test("timeline byte budget leaves History and heartbeat responsive during slow-link startup", async () => {
-  const fixture = createTimelineBudgetFixture("disk", true);
+  const fixture = await createTimelineBudgetFixture("disk", true);
   try {
     for (let index = 0; index < 119; index++)
       fixture.store.append(

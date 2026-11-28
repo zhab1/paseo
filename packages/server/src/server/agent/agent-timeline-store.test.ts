@@ -6,6 +6,8 @@ import { execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { randomUUID } from "node:crypto";
 import { readFileSync, rmSync, writeFileSync } from "node:fs";
+import { stat } from "node:fs/promises";
+import { DatabaseSync } from "node:sqlite";
 import path from "node:path";
 import { TimelineCache } from "./timeline-cache.js";
 import { beforeEach, afterEach, describe, expect, it, vi } from "vitest";
@@ -14,10 +16,10 @@ import { InMemoryAgentTimelineStore, PAGED_HISTORY_ORIGIN } from "./agent-timeli
 describe.each(["memory", "disk"])("timeline store (%s)", (backend) => {
   let cache: TimelineCache | undefined;
   let directory: string | undefined;
-  beforeEach(() => {
+  beforeEach(async () => {
     if (backend === "disk") {
       directory = path.join(process.cwd(), ".dev", "timeline-cache-tests", randomUUID());
-      cache = new TimelineCache(path.join(directory, "timeline.sqlite"));
+      cache = await TimelineCache.create(path.join(directory, "timeline.sqlite"));
     }
   });
   afterEach(() => {
@@ -609,12 +611,12 @@ describe.each(["memory", "disk"])("timeline store (%s)", (backend) => {
   });
 });
 
-it("recreates an interrupted disposable cache before restoring provider history", () => {
+it("recreates an interrupted disposable cache before restoring provider history", async () => {
   const directory = path.join(process.cwd(), ".dev", "timeline-cache-tests", randomUUID());
   const file = path.join(directory, "timeline.sqlite");
   let cache: TimelineCache | undefined;
   try {
-    cache = new TimelineCache(file);
+    cache = await TimelineCache.create(file);
     const savedHistory = path.join(directory, "native-history.jsonl");
     writeFileSync(savedHistory, "saved provider history");
     const old = new InMemoryAgentTimelineStore(cache);
@@ -622,7 +624,11 @@ it("recreates an interrupted disposable cache before restoring provider history"
     cache.close();
     cache = undefined;
     writeFileSync(file, "interrupted cache write");
-    cache = new TimelineCache(file);
+    cache = await TimelineCache.create(file);
+    if (process.platform !== "win32") {
+      expect((await stat(file)).mode & 0o777).toBe(0o600);
+      expect((await stat(directory)).mode & 0o777).toBe(0o700);
+    }
     expect(readFileSync(savedHistory, "utf8")).toBe("saved provider history");
     const restored = new InMemoryAgentTimelineStore(cache);
     restored.initialize("a", { items: [{ type: "user_message", text: "native history" }] });
@@ -635,9 +641,25 @@ it("recreates an interrupted disposable cache before restoring provider history"
   }
 });
 
-it("reads only the candidate window when paging a long cached timeline", () => {
+it("removes the disposable file when SQLite cannot initialize the cache", async () => {
   const directory = path.join(process.cwd(), ".dev", "timeline-cache-tests", randomUUID());
-  const cache = new TimelineCache(path.join(directory, "timeline.sqlite"));
+  const file = path.join(directory, "timeline.sqlite");
+  const error = new Error("Could not write the cache schema");
+  const execute = vi.spyOn(DatabaseSync.prototype, "exec").mockImplementationOnce(() => {
+    throw error;
+  });
+  try {
+    await expect(TimelineCache.create(file)).rejects.toBe(error);
+    await expect(stat(file)).rejects.toMatchObject({ code: "ENOENT" });
+  } finally {
+    execute.mockRestore();
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+it("reads only the candidate window when paging a long cached timeline", async () => {
+  const directory = path.join(process.cwd(), ".dev", "timeline-cache-tests", randomUUID());
+  const cache = await TimelineCache.create(path.join(directory, "timeline.sqlite"));
   try {
     const store = new InMemoryAgentTimelineStore(cache);
     store.initialize("a", { epoch: "epoch" });

@@ -13705,7 +13705,7 @@ test.each([
 
 test.each([false, true])("timeline cache honors explicit store override: %s", async (override) => {
   const dir = mkdtempSync(join(tmpdir(), "paseo-timeline-manager-"));
-  const cache = new TimelineCache(join(dir, "timeline.sqlite"));
+  const cache = await TimelineCache.create(join(dir, "timeline.sqlite"));
   class CachedSession extends TestAgentSession {
     readonly initialTimeline = [
       { item: { type: "assistant_message" as const, messageId: "cached", text: "cached" } },
@@ -13790,7 +13790,7 @@ test.each(["create", "import"])(
       }
     }
     const dir = mkdtempSync(join(tmpdir(), "paseo-paged-manager-"));
-    const cache = new TimelineCache(join(dir, "timeline.sqlite"));
+    const cache = await TimelineCache.create(join(dir, "timeline.sqlite"));
     const manager = new AgentManager({
       clients: { codex: new PagedClient() },
       logger,

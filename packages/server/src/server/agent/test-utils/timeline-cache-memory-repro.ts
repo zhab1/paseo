@@ -8,7 +8,7 @@ import type { AgentTimelineFetchOptions } from "../agent-timeline-store-types.js
 import { TimelineCache } from "../timeline-cache.js";
 
 const directory = path.join(process.cwd(), ".dev", "timeline-cache-tests", randomUUID());
-const cache = new TimelineCache(path.join(directory, "timeline.sqlite"));
+const cache = await TimelineCache.create(path.join(directory, "timeline.sqlite"));
 const assistantFragments = process.argv[2] === "assistant";
 try {
   let store: InMemoryAgentTimelineStore;
