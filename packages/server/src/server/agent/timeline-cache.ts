@@ -4,7 +4,8 @@ import { DatabaseSync } from "node:sqlite";
 import { timelineItemIdentity } from "@getpaseo/protocol/timeline-identity";
 import { continuesTimelineTurn, isTimelineTurnTrigger } from "@getpaseo/protocol/timeline-turn";
 import type { AgentMetric } from "./agent-sdk-types.js";
-import type { AgentTimelineRow } from "./agent-timeline-store-types.js";
+import { materializeTimelinePage } from "./agent-timeline-content.js";
+import type { AgentTimelinePageBudget, AgentTimelineRow } from "./agent-timeline-store-types.js";
 import {
   TimelineProjection,
   selectProjectedEntriesPage,
@@ -13,6 +14,17 @@ import {
   type TimelineLimitDirection,
   type ProjectedTimelinePageSelection,
 } from "./timeline-projection.js";
+
+function continuesCachedTurn(
+  previous: Record<string, unknown>,
+  current: Record<string, unknown>,
+): boolean {
+  return continuesTimelineTurn(
+    typeof previous.turn_id === "string" ? previous.turn_id : undefined,
+    typeof current.turn_id === "string" ? current.turn_id : undefined,
+    Number(current.turn_trigger) === 1,
+  );
+}
 
 /** Disposable projection cache. Native provider histories remain the source of truth. */
 export class TimelineCache {
@@ -94,6 +106,18 @@ export class CachedTimelineProjection {
       .prepare(sql)
       .all(this.key, ...params)
       .map((row) => JSON.parse(String(row.value)) as ProjectedTimelineRow);
+  }
+
+  private *readPageEntries(
+    entries: readonly { seqStart: number }[],
+  ): Iterable<ProjectedTimelineRow> {
+    if (entries.length === 0) return;
+    const read = this.cache.db.prepare(
+      "SELECT value FROM timeline_rows WHERE timeline = ? AND start = ?",
+    );
+    for (const { seqStart } of entries) {
+      yield JSON.parse(String(read.get(this.key, seqStart)!.value)) as ProjectedTimelineRow;
+    }
   }
 
   private save(row: ProjectedTimelineRow): void {
@@ -286,57 +310,34 @@ export class CachedTimelineProjection {
     sourceSeqRanges: TimelineSeqRange[];
   }> {
     let start = startSeq;
-    const rowAt = (seq: number) =>
-      this.cache.db
-        .prepare(
-          "SELECT start, turn_id, turn_trigger FROM timeline_rows WHERE timeline = ? AND start = ?",
-        )
-        .get(this.key, seq)!;
+    const earlier = this.cache.db.prepare(
+      "SELECT start, turn_id, turn_trigger FROM timeline_rows WHERE timeline = ? AND start <= ? ORDER BY start DESC",
+    );
+    const overlap = this.cache.db.prepare(
+      "SELECT min(start) AS first FROM timeline_rows WHERE timeline = ? AND start < ? AND end >= ?",
+    );
     for (;;) {
-      const overlapping = this.cache.db
-        .prepare(
-          "SELECT min(start) AS first FROM timeline_rows WHERE timeline = ? AND start < ? AND end >= ?",
-        )
-        .get(this.key, start, start);
-      if (overlapping?.first !== null && overlapping?.first !== undefined) {
-        start = Number(overlapping.first);
-        continue;
+      let current: Record<string, unknown> | undefined;
+      for (const previous of earlier.iterate(this.key, start)) {
+        if (current && !continuesCachedTurn(previous, current)) break;
+        current = previous;
+        start = Number(previous.start);
       }
-      const current = rowAt(start);
-      const previous = this.cache.db
-        .prepare(
-          "SELECT start, turn_id FROM timeline_rows WHERE timeline = ? AND start < ? ORDER BY start DESC LIMIT 1",
-        )
-        .get(this.key, start);
-      if (
-        !previous ||
-        !continuesTimelineTurn(
-          typeof previous.turn_id === "string" ? previous.turn_id : undefined,
-          typeof current.turn_id === "string" ? current.turn_id : undefined,
-          Number(current.turn_trigger) === 1,
-        )
-      )
-        break;
-      start = Number(previous.start);
+      // A lifecycle update anchored before this turn may pull in its own turn.
+      // Check after walking the run so we query overlap only once per turn.
+      const coveredStart = Number(overlap.get(this.key, start, start)?.first ?? start);
+      if (coveredStart === start) break;
+      start = coveredStart;
     }
     let last = selected.entries.at(-1)!.seqStart;
     if (options.direction === "before") {
-      for (;;) {
-        const current = rowAt(last);
-        const next = this.cache.db
-          .prepare(
-            "SELECT start, turn_id, turn_trigger FROM timeline_rows WHERE timeline = ? AND start > ? ORDER BY start LIMIT 1",
-          )
-          .get(this.key, last);
-        if (
-          !next ||
-          !continuesTimelineTurn(
-            typeof current.turn_id === "string" ? current.turn_id : undefined,
-            typeof next.turn_id === "string" ? next.turn_id : undefined,
-            Number(next.turn_trigger) === 1,
-          )
-        )
-          break;
+      const later = this.cache.db.prepare(
+        "SELECT start, turn_id, turn_trigger FROM timeline_rows WHERE timeline = ? AND start >= ? ORDER BY start",
+      );
+      let current: Record<string, unknown> | undefined;
+      for (const next of later.iterate(this.key, last)) {
+        if (current && !continuesCachedTurn(current, next)) break;
+        current = next;
         last = Number(next.start);
       }
     }
@@ -373,7 +374,11 @@ export class CachedTimelineProjection {
     cursorSeq?: number;
     limit: number;
     wholeTurns?: boolean;
-  }) {
+    pageBudget?: AgentTimelinePageBudget;
+  }): ProjectedTimelinePageSelection<ProjectedTimelineRow> & {
+    priorAssistantMessageIds: string[];
+    oversizedCandidateCount?: number;
+  } {
     const backwards = options.direction !== "after";
     const limit = Math.max(0, Math.floor(options.limit));
     let boundary = options.bounds.maxSeq;
@@ -407,21 +412,27 @@ export class CachedTimelineProjection {
         )
         .get(this.key, selected.startSeq, selected.startSeq);
     }
-    const entries = selected.entries.map(
-      (row) =>
-        this.read(
-          "SELECT value FROM timeline_rows WHERE timeline = ? AND start = ?",
-          row.seqStart,
-        )[0]!,
+    const entries = materializeTimelinePage(
+      this.readPageEntries(selected.entries),
+      selected.entries.length,
+      options.pageBudget,
     );
+    if (entries === null) {
+      return {
+        ...selected,
+        entries: [],
+        priorAssistantMessageIds: [],
+        oversizedCandidateCount: selected.entries.length,
+      };
+    }
     const selectedAnchors = new Set(entries.map((entry) => entry.seqStart));
+    const prior = this.cache.db.prepare(
+      "SELECT start FROM timeline_rows WHERE timeline = ? AND start < ? AND assistant_message_id = ?",
+    );
     const priorAssistantMessageIds = entries.flatMap(({ item }) => {
       if (item.type !== "assistant_message" || !item.messageId || selected.startSeq === null)
         return [];
-      return this.cache.db
-        .prepare(
-          "SELECT start FROM timeline_rows WHERE timeline = ? AND start < ? AND assistant_message_id = ?",
-        )
+      return prior
         .all(this.key, selected.startSeq, item.messageId)
         .some((row) => !selectedAnchors.has(Number(row.start)))
         ? [item.messageId]

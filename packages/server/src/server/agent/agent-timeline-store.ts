@@ -1,7 +1,7 @@
 import { CachedTimelineProjection, type TimelineCache } from "./timeline-cache.js";
 import { randomUUID } from "node:crypto";
 import { TimelineProjection, type ProjectedTimelineRow } from "./timeline-projection.js";
-import { limitAgentTimelineItemContent } from "./agent-timeline-content.js";
+import { materializeTimelinePage } from "./agent-timeline-content.js";
 import type { AgentMetric, AgentTimelineItem } from "./agent-sdk-types.js";
 import type {
   AgentTimelineFetchOptions,
@@ -28,6 +28,28 @@ const DEFAULT_TIMELINE_FETCH_LIMIT = 200;
 export const PAGED_HISTORY_ORIGIN = 2 ** 40;
 function cloneRow<T extends AgentTimelineRow>(row: T): T {
   return { ...row };
+}
+
+function readProjectedPage(
+  projection: AgentTimelineState["projection"],
+  options: Parameters<CachedTimelineProjection["selectPage"]>[0],
+): ReturnType<CachedTimelineProjection["selectPage"]> {
+  if (projection instanceof CachedTimelineProjection) return projection.selectPage(options);
+  const page = projection.selectPage(options);
+  const entries = materializeTimelinePage(page.entries, page.entries.length, options.pageBudget);
+  if (entries === null) {
+    return {
+      ...page,
+      entries: [],
+      priorAssistantMessageIds: [],
+      oversizedCandidateCount: page.entries.length,
+    };
+  }
+  return {
+    ...page,
+    entries,
+    priorAssistantMessageIds: projection.getPriorAssistantMessageIds(page),
+  };
 }
 
 export class InMemoryAgentTimelineStore {
@@ -165,12 +187,13 @@ export class InMemoryAgentTimelineStore {
       state.minSeq > 0 &&
       cursor.seq < state.minSeq - 1;
     const reset = staleCursor || gap;
-    const page = state.projection.selectPage({
+    const page = readProjectedPage(state.projection, {
       bounds: window,
       direction: reset ? ("tail" as const) : direction,
       cursorSeq: cursor?.seq,
       limit: options?.limit ?? DEFAULT_TIMELINE_FETCH_LIMIT,
       wholeTurns: options?.wholeTurns,
+      pageBudget: options?.pageBudget,
     });
     return {
       epoch: state.epoch,
@@ -183,16 +206,9 @@ export class InMemoryAgentTimelineStore {
       hasNewer: page.hasNewer,
       startSeq: page.startSeq,
       endSeq: page.endSeq,
-      priorAssistantMessageIds:
-        "priorAssistantMessageIds" in page
-          ? (page.priorAssistantMessageIds as string[])
-          : (state.projection as TimelineProjection).getPriorAssistantMessageIds(page),
-      // Stored rows are already within budget; this bounds assistant and reasoning merges.
-      rows: page.entries.map((entry) =>
-        Object.assign({ seq: entry.seqEnd }, entry, {
-          item: limitAgentTimelineItemContent(entry.item),
-        }),
-      ),
+      priorAssistantMessageIds: page.priorAssistantMessageIds,
+      rows: page.entries,
+      oversizedCandidateCount: page.oversizedCandidateCount,
     };
   }
 
@@ -214,7 +230,11 @@ export class InMemoryAgentTimelineStore {
     while (!page.staleCursor && history.hasOlder()) {
       // Native pages can project to fewer rows. Return available rows immediately;
       // filling the display limit here can replay the entire remaining history.
-      if (options?.direction === "after" || (limit > 0 && page.rows.length > 0)) break;
+      if (
+        options?.direction === "after" ||
+        (limit > 0 && (page.rows.length > 0 || page.oversizedCandidateCount !== undefined))
+      )
+        break;
       let pending = this.historyLoads.get(agentId);
       if (!pending) {
         pending = Promise.resolve().then(async () => {

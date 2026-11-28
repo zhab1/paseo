@@ -136,6 +136,7 @@ import type {
   AgentTimelineFetchResult,
   ManagedAgent,
 } from "./agent/agent-manager.js";
+import type { AgentTimelinePageBudget } from "./agent/agent-timeline-store-types.js";
 import { createAgentCommand } from "./agent/create-agent/create.js";
 import {
   inheritAgentBackground,
@@ -382,6 +383,61 @@ function beginAgentDeleteIfSupported(agentStorage: AgentStorage, agentId: string
 const MAX_HISTORY_RESPONSE_BYTES = 47 * 1024;
 // Retain useful conversation depth while bounding each timeline RPC's wire work.
 const MAX_TIMELINE_RESPONSE_BYTES = 200 * 1024;
+const RETRY_TIMELINE_RESPONSE_BYTES = 50 * 1024;
+const OLDER_TIMELINE_RETRY_WINDOW_MS = 90_000;
+
+type AgentTimelineRequest = Extract<
+  SessionInboundMessage,
+  { type: "fetch_agent_timeline_request" }
+>;
+type AgentTimelineResponse = Extract<
+  SessionOutboundMessage,
+  { type: "fetch_agent_timeline_response" }
+>;
+
+function timelineBudgetCursor(
+  request: AgentTimelineRequest,
+  cursor: AgentTimelineCursor | undefined,
+): AgentTimelineCursor | undefined {
+  // A trimmed prompt jump must still end at its target rather than following it.
+  if (request.mergeWindow && request.direction === "before" && cursor && request.limit) {
+    return { ...cursor, seq: cursor.seq - Math.floor(request.limit / 2) };
+  }
+  return cursor;
+}
+
+async function fitTimelineResponse(options: {
+  page: AgentTimelineFetchResult;
+  maxBytes: number;
+  fullSnapshot: boolean;
+  buildResponse(page: AgentTimelineFetchResult): AgentTimelineResponse;
+  fetchPage(limit: number): Promise<AgentTimelineFetchResult>;
+}): Promise<AgentTimelineResponse> {
+  const { page, maxBytes, fullSnapshot, buildResponse, fetchPage } = options;
+  const fits = (response: AgentTimelineResponse) =>
+    Buffer.byteLength(JSON.stringify({ type: "session", message: response })) <= maxBytes;
+  if (page.oversizedCandidateCount === undefined) {
+    const initial = buildResponse(page);
+    if (fullSnapshot || page.rows.length <= 1 || fits(initial)) return initial;
+  }
+  // Reselect whole entries rather than trimming their wire representation, so
+  // source coverage and cursors describe what actually left the server.
+  let low = 1;
+  let high = page.oversizedCandidateCount ?? page.rows.length;
+  let fitting: AgentTimelineResponse | undefined;
+  while (low <= high) {
+    const limit = Math.floor((low + high) / 2);
+    const selected = await fetchPage(limit);
+    const candidate =
+      selected.oversizedCandidateCount === undefined ? buildResponse(selected) : undefined;
+    if (candidate && fits(candidate)) {
+      fitting = candidate;
+      low = limit + 1;
+    } else high = limit - 1;
+  }
+  // An intact entry or unusually large agent envelope can exceed the budget.
+  return fitting ?? buildResponse(await fetchPage(1));
+}
 
 const FETCH_AGENTS_SORT_KEYS = ["status_priority", "created_at", "updated_at", "title"] as const;
 
@@ -908,6 +964,10 @@ export class Session {
   private registryMutationQueue: Promise<void> = Promise.resolve();
   private projectUpdateQueue: Promise<void> = Promise.resolve();
   private isCleanedUp = false;
+  private readonly olderTimelineRequests = new Map<
+    string,
+    { cursor: AgentTimelineCursor; requestedAt: number }
+  >();
   private readonly timelineSubscriptions = new Map<
     string,
     { owner: OwnedSubscription; agentIds: Set<string> }
@@ -8925,18 +8985,34 @@ export class Session {
     });
   }
 
+  private olderTimelineResponseBytes(agentId: string, cursor: AgentTimelineCursor): number {
+    if (cursor.epoch !== this.agentManager.getLoadedTimelineHead(agentId)?.epoch) {
+      return MAX_TIMELINE_RESPONSE_BYTES;
+    }
+    // A client can retry after a timeout or a dropped connection. A recent
+    // repeat is the signal for either case. The logical Session survives an
+    // ordinary reconnect and isolates the state from other clients.
+    const now = performance.now();
+    for (const [id, request] of this.olderTimelineRequests) {
+      if (now - request.requestedAt < OLDER_TIMELINE_RETRY_WINDOW_MS) break;
+      this.olderTimelineRequests.delete(id);
+    }
+    const previous = this.olderTimelineRequests.get(agentId);
+    const retrying = previous?.cursor.epoch === cursor.epoch && previous.cursor.seq === cursor.seq;
+    // A new cursor begins at the normal budget. Keep chronological order so
+    // inactive conversations expire without a separate timer.
+    this.olderTimelineRequests.delete(agentId);
+    this.olderTimelineRequests.set(agentId, { cursor, requestedAt: now });
+    return retrying ? RETRY_TIMELINE_RESPONSE_BYTES : MAX_TIMELINE_RESPONSE_BYTES;
+  }
+
   private async handleFetchAgentTimelineRequest(
-    msg: Extract<SessionInboundMessage, { type: "fetch_agent_timeline_request" }>,
+    msg: AgentTimelineRequest,
     source?: object,
   ): Promise<void> {
-    const direction: AgentTimelineFetchDirection = msg.direction ?? (msg.cursor ? "after" : "tail");
+    const { cursor } = msg;
+    const direction: AgentTimelineFetchDirection = msg.direction ?? (cursor ? "after" : "tail");
     const projection = "projected" as const;
-    const cursor: AgentTimelineCursor | undefined = msg.cursor
-      ? {
-          epoch: msg.cursor.epoch,
-          seq: msg.cursor.seq,
-        }
-      : undefined;
 
     try {
       const snapshot = await ensureAgentLoaded(msg.agentId, {
@@ -8946,13 +9022,39 @@ export class Session {
         purpose: "history",
       });
       const agentPayload = await this.buildAgentPayload(snapshot);
-
-      const timeline = await this.agentManager.fetchTimelinePage(msg.agentId, {
-        direction,
-        cursor,
-        limit: msg.limit,
-        wholeTurns: msg.wholeTurns,
-      });
+      let maxBytes =
+        direction === "before" && cursor && msg.limit !== 0 && msg.mergeWindow !== true
+          ? this.olderTimelineResponseBytes(msg.agentId, cursor)
+          : MAX_TIMELINE_RESPONSE_BYTES;
+      const agentBytes = msg.limit === 0 ? 0 : Buffer.byteLength(JSON.stringify(agentPayload));
+      const pageBudget: AgentTimelinePageBudget | undefined =
+        msg.limit === 0
+          ? undefined
+          : {
+              bytes: maxBytes - agentBytes,
+              // Mobile timestamp projection can only add bytes. The item alone
+              // is a lower bound that does not count the response envelope.
+              itemBytes: (item) =>
+                this.supportsTimelineItem(item, source)
+                  ? Buffer.byteLength(JSON.stringify(item))
+                  : 0,
+            };
+      const fetchInitialPage = () =>
+        this.agentManager.fetchTimelinePage(msg.agentId, {
+          direction,
+          cursor,
+          limit: msg.limit,
+          wholeTurns: msg.wholeTurns,
+          pageBudget,
+        });
+      let timeline = await fetchInitialPage();
+      if (timeline.staleCursor && maxBytes === RETRY_TIMELINE_RESPONSE_BYTES && pageBudget) {
+        // A rewind may change epochs between the live-head check and the queued
+        // timeline read. A reset is a new page, even when we had a pending retry.
+        maxBytes = MAX_TIMELINE_RESPONSE_BYTES;
+        pageBudget.bytes = maxBytes - agentBytes;
+        timeline = await fetchInitialPage();
+      }
       const buildResponse = (fetchedControlTimeline: AgentTimelineFetchResult) => {
         const selectedTimeline = {
           timeline: fetchedControlTimeline,
@@ -9018,60 +9120,21 @@ export class Session {
           },
         };
       };
-      let response = buildResponse(timeline);
-      // Prompt jumps center their target in the original requested window. If
-      // that window must shrink, end at the target instead of dropping it with
-      // the newer context. Ordinary older-history cursors remain unchanged.
-      const budgetCursor =
-        msg.mergeWindow === true &&
-        direction === "before" &&
-        cursor &&
-        msg.limit !== undefined &&
-        msg.limit > 0
-          ? { ...cursor, seq: cursor.seq - Math.floor(msg.limit / 2) }
-          : cursor;
-      // Reselect through the store so source coverage, overlap resets, and cursors
-      // describe the delivered rows. Whole turns are a preference; one intact
-      // entry (or a large agent envelope) may exceed the budget to make progress.
-      if (
-        msg.limit !== 0 &&
-        timeline.rows.length > 1 &&
-        Buffer.byteLength(JSON.stringify({ type: "session", message: response })) >
-          MAX_TIMELINE_RESPONSE_BYTES
-      ) {
-        let low = 1;
-        let high = timeline.rows.length;
-        let fitting: typeof response | undefined;
-        // Item-count pages grow by nested projected rows in the selected direction.
-        // Search their counts instead of discarding half a conversation or scanning linearly.
-        while (low <= high) {
-          const limit = Math.floor((low + high) / 2);
-          const selected = await this.agentManager.fetchTimelinePage(msg.agentId, {
+      const budgetCursor = timelineBudgetCursor(msg, cursor);
+      const response = await fitTimelineResponse({
+        page: timeline,
+        maxBytes,
+        fullSnapshot: msg.limit === 0,
+        buildResponse,
+        fetchPage: (limit) =>
+          this.agentManager.fetchTimelinePage(msg.agentId, {
             direction,
             cursor: budgetCursor,
             limit,
             wholeTurns: false,
-          });
-          const selectedResponse = buildResponse(selected);
-          if (
-            Buffer.byteLength(JSON.stringify({ type: "session", message: selectedResponse })) <=
-            MAX_TIMELINE_RESPONSE_BYTES
-          ) {
-            fitting = selectedResponse;
-            low = limit + 1;
-          } else high = limit - 1;
-        }
-        response =
-          fitting ??
-          buildResponse(
-            await this.agentManager.fetchTimelinePage(msg.agentId, {
-              direction,
-              cursor: budgetCursor,
-              limit: 1,
-              wholeTurns: false,
-            }),
-          );
-      }
+            pageBudget,
+          }),
+      });
       this.emitForSource(response, source);
     } catch (error) {
       this.sessionLogger.error(
