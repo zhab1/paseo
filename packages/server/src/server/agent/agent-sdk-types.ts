@@ -202,8 +202,16 @@ export interface AgentPersistenceHandle {
 }
 
 export type AgentPromptContentBlock =
-  | { type: "text"; text: string }
-  | { type: "image"; data: string; mimeType: string }
+  | {
+      type: "text";
+      text: string;
+    }
+  | {
+      type: "image";
+      data: string;
+      mimeType: string;
+      uploadedImage?: import("@getpaseo/protocol/agent-types").UploadedImage;
+    }
   | AgentAttachment;
 
 export type AgentPromptInput = string | AgentPromptContentBlock[];
@@ -732,6 +740,18 @@ export interface AgentUsageSession {
   model?: string;
   env: Record<string, string>;
   sessionKey: string;
+}
+
+/** An enabled provider configured with its own env, supplied to host usage discovery. */
+export interface ProviderUsageEnvironment {
+  /** Base provider ID (the provider a custom provider extends, or its own ID). */
+  provider: string;
+  /** Provider display label, used to name logins discovered through it. */
+  label: string;
+  /** Effective launch environment for the provider (sanitized at the usage registry boundary). */
+  env: Record<string, string>;
+  /** Keys explicitly configured in the provider's own `env` override, when known. */
+  configuredEnvKeys?: readonly string[];
 }
 
 export interface AgentSession {
