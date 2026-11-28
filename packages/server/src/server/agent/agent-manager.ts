@@ -138,7 +138,13 @@ import {
   type DaemonBackgroundWorkKey,
 } from "./background-work/index.js";
 import { withTimeout } from "../../utils/promise-timeout.js";
-import { buildSessionConfig, extractAttention } from "../persistence-hooks.js";
+import {
+  buildConfigOverrides,
+  buildSessionConfig,
+  extractAttention,
+  extractTimestamps,
+  toAgentPersistenceHandle,
+} from "../persistence-hooks.js";
 
 const RELOAD_SESSION_CLOSE_TIMEOUT_MS = 3_000;
 const INTERRUPT_SESSION_TIMEOUT_MS = 2_000;
@@ -1889,16 +1895,40 @@ export class AgentManager {
   }
 
   /**
-   * Opens a stored agent whose provider left no session to resume: its first session, created
-   * from the record as it is when the lane reaches it. A write queued ahead (`setMetadata`,
-   * `setLabels`) is in that record; one queued behind applies to the live agent.
+   * Opens a stored agent that appeared to have no resume handle. Recheck the record in its
+   * lifecycle lane before creating a first session. Any earlier writes are visible here.
    */
-  createAgentFromRecord(agentId: string): Promise<ManagedAgent> {
+  createAgentFromRecord(
+    agentId: string,
+    resumeOptions?: AgentResumeSessionOptions,
+  ): Promise<ManagedAgent> {
     const resolvedAgentId = validateAgentId(agentId, "createAgentFromRecord");
     return this.trackAgentRegistrationOperation(
       this.runLifecycleMutation(resolvedAgentId, async () => {
         const record = await this.requireRegistry().get(resolvedAgentId);
         if (!record) throw new AgentNotFoundError(resolvedAgentId);
+        const handle = this.getStoredAgentPersistence(record);
+        if (handle) {
+          return this.resumeAgentFromPersistenceInternal(
+            handle,
+            buildConfigOverrides(record),
+            resolvedAgentId,
+            { ...extractTimestamps(record), attention: extractAttention(record) },
+            resumeOptions,
+          );
+        }
+        if (
+          this.adapterOf(record.provider) === "codex" &&
+          (record.persistence ||
+            record.runtimeInfo?.sessionId ||
+            record.lastUserMessageAt ||
+            record.lastStatus === "running" ||
+            (await this.hasUnboundCodexHistory(resolvedAgentId)))
+        ) {
+          throw new Error(
+            `Cannot restore Codex agent ${resolvedAgentId} without its native resume handle`,
+          );
+        }
         const config = buildSessionConfig(record, {
           validProviders: this.getRegisteredProviderIds(),
         });
@@ -2302,12 +2332,40 @@ export class AgentManager {
     );
   }
 
-  private reloadAgentSessionInternal(
+  private async reloadAgentSessionInternal(
     agentId: string,
     overrides?: Partial<AgentSessionConfig>,
     options?: { rehydrateFromDisk?: boolean },
   ): Promise<ManagedAgent> {
+    this.assertAcceptingAgentRegistrations();
+    const existing = this.requireSessionAgent(agentId);
+    const repaired = await this.recoverMissingCodexPersistence(existing);
+    // Refresh can repair an existing writer without interrupting or replacing it.
+    if (repaired && options?.rehydrateFromDisk && !overrides) return existing;
     return this.launchAgent(agentId, () => this.reopenAgentSession(agentId, overrides, options));
+  }
+
+  private async recoverMissingCodexPersistence(agent: ActiveManagedAgent): Promise<boolean> {
+    if (this.adapterOf(agent.provider) !== "codex") return false;
+    this.refreshSessionPersistence(agent);
+    if (agent.persistence) return false;
+
+    const recovery = await agent.session.recoverPersistence?.();
+    this.refreshSessionPersistence(agent);
+    if (agent.persistence) {
+      await this.refreshRuntimeInfo(agent, { emit: false });
+      await this.persistSnapshot(agent);
+      return true;
+    }
+    if (
+      recovery === "unknown" ||
+      agent.lastUserMessageAt ||
+      this.hasInFlightRun(agent.id) ||
+      (await this.hasUnboundCodexHistory(agent.id))
+    ) {
+      throw new Error(`Cannot refresh Codex agent ${agent.id} without its native resume handle`);
+    }
+    return false;
   }
 
   /**
@@ -2329,7 +2387,6 @@ export class AgentManager {
     overrides?: Partial<AgentSessionConfig>,
     options?: { rehydrateFromDisk?: boolean },
   ): Promise<ManagedAgent> {
-    this.assertAcceptingAgentRegistrations();
     let existing = this.requireSessionAgent(agentId);
     if (this.hasInFlightRun(agentId)) {
       await this.cancelAgentRunBefore(agentId, "reload");
@@ -2474,6 +2531,13 @@ export class AgentManager {
       throw this.unsupportedMcpError(providerLaunchConfig, launchContext);
     }
     return providerLaunchConfig;
+  }
+
+  private async hasUnboundCodexHistory(agentId: string): Promise<boolean> {
+    return (
+      this.timelineStore.getItemCount(agentId) > 0 ||
+      ((await this.durableTimelineStore?.getLatestCommittedSeq(agentId)) ?? 0) > 0
+    );
   }
 
   private async closeReloadedSession(session: AgentSession, agentId: string): Promise<void> {
@@ -7109,6 +7173,19 @@ export class AgentManager {
       // Provider may not support model listing — leave model undefined.
       return undefined;
     }
+  }
+
+  getStoredAgentPersistence(record: StoredAgentRecord): AgentPersistenceHandle | null {
+    const stored = toAgentPersistenceHandle(this.getRegisteredProviderIds(), record.persistence);
+    if (stored || this.adapterOf(record.provider) !== "codex") return stored;
+    // Codex runtime info only publishes this ID after the bound root is resumable.
+    const runtime = record.runtimeInfo;
+    if (runtime?.provider !== record.provider || !runtime.sessionId) return null;
+    return {
+      provider: record.provider,
+      sessionId: runtime.sessionId,
+      nativeHandle: runtime.sessionId,
+    };
   }
 
   /** The adapter a provider id runs on: a custom provider is named by the one it extends. */

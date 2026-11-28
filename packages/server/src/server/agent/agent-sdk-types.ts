@@ -776,6 +776,8 @@ export interface AgentSession {
   ): Promise<AgentPermissionResult | void>;
   /** Null until a new provider process could resume this session; see docs/providers.md. */
   describePersistence(): AgentPersistenceHandle | null;
+  /** Check the bound session in place and publish the handle if it is now resumable. */
+  recoverPersistence?(): Promise<"saved" | "unsaved" | "unknown">;
   /**
    * Resolve once every foreground turn that predates this call can no longer run or become active.
    * Calling while already idle is a successful no-op. Reject only when foreground ownership is

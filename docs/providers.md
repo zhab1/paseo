@@ -655,7 +655,9 @@ interface AgentSession {
 }
 ```
 
-`describePersistence()` returns a handle only once a new provider process could resume it. Reload, idle runtime collection and daemon restart resume whatever handle the agent stored; a stored agent without one starts a new session instead. When there is no handle, `AgentManager` stores `getRuntimeInfo().sessionId` as one, so that ID follows the same rule. Codex, for example, starts a thread when the agent is created but writes its rollout only at its first turn, and `thread/resume` fails for it until then, so its adapter reports neither ID before Codex announces that turn.
+`describePersistence()` returns a handle only once a new provider process could resume it. Reload, idle runtime collection and daemon restart use the stored handle. When there is no handle, `AgentManager` stores `getRuntimeInfo().sessionId` as one, so that ID follows the same rule. An empty stored agent can start its first session on demand.
+
+Codex creates a thread before the first turn and saves its rollout at the first turn. Refreshing a loaded Codex chat with a missing handle can recover it from the same process's root thread and save it without interrupting the chat. A stored Codex runtime ID can also recover a missing handle because the adapter reports that ID only for a resumable root. When a saved conversation lacks confirmed root identity, Paseo keeps the existing data and reports that it cannot refresh or restore the chat.
 
 `setMode` and `setThinkingOption` may return an `AgentProviderNotice` when the provider knows the change needs user-facing context. For example, providers that stage changes until the next turn should return an `info` notice while a turn is already running. The app renders the notice generically as a toast; provider-specific lifecycle behavior stays in the provider implementation.
 

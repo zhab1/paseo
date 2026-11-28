@@ -109,6 +109,7 @@ import {
 import { createTestLogger } from "../../../test-utils/test-logger.js";
 import { asInternals as castInternals, createStub } from "../../test-utils/class-mocks.js";
 import { AgentManager } from "../agent-manager.js";
+import { ensureAgentLoaded } from "../agent-loading.js";
 import { toStoredAgentRecord } from "../agent-projections.js";
 import { AgentStorage } from "../agent-storage.js";
 import { buildProviderRegistry } from "../provider-registry.js";
@@ -1933,6 +1934,205 @@ describe("Codex app-server provider", () => {
       appServer.assertNoErrors();
     } finally {
       await session.close();
+    }
+  });
+
+  test.each(["notification first", "response first", "join without notification"])(
+    "saves the first accepted Codex turn with %s",
+    async (order) => {
+      const threadId = "thread-1";
+      const turnId = "native-turn";
+      const appServer = createFakeCodexAppServer({
+        "turn/start": async () => {
+          if (order === "notification first") {
+            appServer.startsTurn({ threadId, turnId });
+            await saved;
+          }
+          return { turn: { id: turnId } };
+        },
+        "thread/read": () => ({
+          thread: {
+            id: threadId,
+            path: order === "join without notification" ? "/fixture/native-rollout.jsonl" : null,
+          },
+        }),
+      });
+      const session =
+        await createProviderWithFakeAppServer(appServer).createSession(createConfig());
+      const events: AgentStreamEvent[] = [];
+      session.subscribe((event) => events.push(event));
+      const saved = waitForNextEvent(session, "thread_started");
+      try {
+        expect(session.describePersistence()).toBeNull();
+        await session.startTurn("Start the conversation");
+        appServer.startsTurn({ threadId: "pending-child", turnId: "child-turn" });
+        if (order === "response first") appServer.startsTurn({ threadId, turnId });
+        await expect(saved).resolves.toMatchObject({ sessionId: threadId });
+        appServer.startsTurn({ threadId, turnId });
+        const finished = waitForNextEvent(session, "turn_completed");
+        appServer.completeTurn({ threadId });
+        await finished;
+        await expect(session.getRuntimeInfo()).resolves.toMatchObject({ sessionId: threadId });
+        expect(events.filter((event) => event.type === "thread_started")).toHaveLength(1);
+        expect(events.filter((event) => event.type === "turn_started")).toEqual([
+          { type: "turn_started", provider: "codex", turnId },
+        ]);
+        appServer.assertNoErrors();
+      } finally {
+        await session.close();
+      }
+    },
+  );
+
+  test("repairs a missing Codex handle in place and restores the original chat from disk", async () => {
+    const threadId = "thread-1";
+    const dir = await mkdtemp(path.join(tmpdir(), "codex-persistence-"));
+    const logger = createTestLogger();
+    const storageDir = path.join(dir, "agents");
+    const storage = new AgentStorage(storageDir, logger);
+    const turns = [
+      { id: "first-turn", items: [codexUserItem("first-message", "First question")] },
+      { id: "latest-turn", items: [codexAgentItem("Latest answer")] },
+    ];
+    let reportedId = "other-thread";
+    let source: unknown = "cli";
+    const appServer = createFakeCodexAppServer({
+      "turn/start": () => ({ turn: { id: "first-turn" } }),
+      "thread/read": () => ({
+        thread: { id: reportedId, source, path: "/fixture/native-rollout.jsonl", turns },
+      }),
+    });
+    const provider = createProviderWithFakeAppServer(appServer);
+    vi.spyOn(provider, "isAvailable").mockResolvedValue(true);
+    const manager = new AgentManager({ clients: { codex: provider }, registry: storage, logger });
+    const restoredServer = createFakeCodexAppServer({
+      "thread/read": () => ({
+        thread: { id: threadId, path: "/fixture/native-rollout.jsonl", turns },
+      }),
+    });
+    const restoredProvider = createProviderWithFakeAppServer(restoredServer);
+    vi.spyOn(restoredProvider, "isAvailable").mockResolvedValue(true);
+    const disk = new AgentStorage(storageDir, logger);
+    const restarted = new AgentManager({
+      clients: { codex: restoredProvider },
+      registry: disk,
+      logger,
+    });
+    let agentId: string | undefined;
+    let run: ReturnType<AgentManager["runAgent"]> | undefined;
+    try {
+      const config = createConfig({ cwd: dir, model: "gpt-5.4", modeId: "auto" });
+      const original = await manager.createAgent(config, undefined, { workspaceId: undefined });
+      agentId = original.id;
+      run = manager.runAgent(agentId, "First question");
+      void run.catch(() => {});
+      await appServer.waitForTurnStart();
+      emitCodexUserMessage(appServer, {
+        id: "first-message",
+        text: "First question",
+        turnId: "first-turn",
+      });
+      await vi.waitFor(async () => {
+        expect(await storage.get(original.id)).toMatchObject({
+          persistence: null,
+          runtimeInfo: { sessionId: null },
+          lastUserMessageAt: expect.any(String),
+        });
+      });
+      const legacy = await storage.get(agentId);
+      const legacyDisk = new AgentStorage(storageDir, logger);
+      const withoutBinding = new AgentManager({
+        clients: { codex: restoredProvider },
+        registry: legacyDisk,
+        logger,
+      });
+      await expect(
+        ensureAgentLoaded(agentId, {
+          agentManager: withoutBinding,
+          agentStorage: legacyDisk,
+          logger,
+        }),
+      ).rejects.toThrow("without its native resume handle");
+      expect(await legacyDisk.get(agentId)).toEqual(legacy);
+      expect(restoredServer.requests()).toHaveLength(0);
+      await expect(
+        manager.reloadAgentSession(agentId, undefined, { rehydrateFromDisk: true }),
+      ).rejects.toThrow("without its native resume handle");
+      reportedId = threadId;
+      source = { subAgent: "review" };
+      await expect(
+        manager.reloadAgentSession(agentId, undefined, { rehydrateFromDisk: true }),
+      ).rejects.toThrow("without its native resume handle");
+      expect(manager.getAgent(agentId)?.session).toBe(original.session);
+      expect(manager.hasInFlightRun(agentId)).toBe(true);
+      expect(await storage.get(agentId)).toEqual(legacy);
+
+      source = "cli";
+      const recovered = await manager.reloadAgentSession(agentId, undefined, {
+        rehydrateFromDisk: true,
+      });
+      expect(recovered.session).toBe(original.session);
+      expect(manager.hasInFlightRun(agentId)).toBe(true);
+      expect(appServer.requests()).not.toContainEqual(
+        expect.objectContaining({ method: "turn/interrupt" }),
+      );
+      expect(recovered).toMatchObject({
+        id: agentId,
+        persistence: { sessionId: threadId, nativeHandle: threadId },
+        runtimeInfo: { sessionId: threadId },
+      });
+      await manager.updateAgentMetadata(agentId, { labels: { category: "example" } });
+      expect(await storage.get(agentId)).toMatchObject({
+        persistence: { sessionId: threadId, nativeHandle: threadId },
+        runtimeInfo: { sessionId: threadId },
+      });
+      expect(
+        appServer.requests().filter((request) => request.method === "thread/start"),
+      ).toHaveLength(1);
+      appServer.completeTurn({ threadId });
+      await expect(run).resolves.toMatchObject({ sessionId: threadId });
+      await manager.closeAgent(agentId);
+      await storage.flush();
+      const durable = await disk.get(agentId);
+      expect(durable).toMatchObject({
+        persistence: { sessionId: threadId, nativeHandle: threadId },
+        runtimeInfo: { sessionId: threadId },
+      });
+      // A durable runtime ID can still prove the root if an older record lost the handle.
+      await disk.upsert({ ...durable!, persistence: null });
+
+      const restored = await ensureAgentLoaded(agentId, {
+        agentManager: restarted,
+        agentStorage: disk,
+        logger,
+      });
+      expect(restored).toMatchObject({
+        id: agentId,
+        config: { model: "gpt-5.4", modeId: "auto" },
+        labels: { category: "example" },
+        persistence: { sessionId: threadId },
+      });
+      expect(restarted.getTimeline(agentId)).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({ type: "user_message", text: "First question" }),
+          expect.objectContaining({ type: "assistant_message", text: "Latest answer" }),
+        ]),
+      );
+      expect(restoredServer.requests()).not.toContainEqual(
+        expect.objectContaining({ method: "thread/start" }),
+      );
+      appServer.assertNoErrors();
+      restoredServer.assertNoErrors();
+    } finally {
+      if (run && agentId && manager.hasInFlightRun(agentId)) {
+        appServer.completeTurn({ threadId });
+        await run.catch(() => {});
+      }
+      if (agentId && manager.getAgent(agentId)) await manager.closeAgent(agentId);
+      if (agentId && restarted.getAgent(agentId)) await restarted.closeAgent(agentId);
+      await storage.flush();
+      await disk.flush();
+      rmSync(dir, { recursive: true, force: true });
     }
   });
 

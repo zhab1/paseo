@@ -17307,6 +17307,7 @@ const results = {
   "model/list": { data: [{ id: "gpt-5.4", isDefault: true, defaultReasoningEffort: "medium" }] },
   "skills/list": { data: [] },
   "thread/start": { thread: { id: "thread-1" } },
+  "thread/read": { thread: { id: "thread-1", path: null } },
   "thread/resume": { thread: { id: "thread-1" } },
   "thread/loaded/list": { data: [] },
   "thread/backgroundTerminals/list": { data: [], nextCursor: null },
