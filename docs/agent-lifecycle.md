@@ -52,9 +52,9 @@ native goals or pending questions need recovery. This includes archived descenda
 native turn/goal metadata and a read-only child-index query, with at most 100 descendants and five
 seconds for the entire check. Codex's descendant-list API can omit children whose optional metadata
 row is missing, so the index query uses the same unjoined edges as native recovery. It reads only
-IDs, never message histories. The query is bound to the inspected Codex 0.160.0 `state_5.sqlite`
-schema and the native process's startup SQLite home; inspect this contract before enabling it for
-another Codex release. Unsupported versions, incomplete graphs, unknown or unavailable state, and
+IDs, never message histories. The query uses the verified `state_5.sqlite` schema in the native
+process's startup SQLite home on Codex 0.160.0, 0.169.1, and 0.172.0. Qualify the schema and
+spawn-edge recovery on any other release before enabling deferral. Unsupported versions, incomplete graphs, unknown or unavailable state, and
 already-loaded native runtimes retain immediate recovery; deferral also requires goal support.
 Stopped goals (`paused`, `blocked`,
 `usageLimited`, `budgetLimited`, `complete`) permit deferral. These are app-server wire values;
@@ -99,7 +99,9 @@ Provider checks follow the signals their runtimes expose:
   process starts empty. CLI 2.1.292 or newer is known to support the roster; older binaries must
   demonstrate support by emitting one. Unknown versions stay resident until then.
 - Codex checks turn status, active goals and background terminals for loaded threads, including
-  native children, and protects pending provider requests and questions. App servers without the terminal-list RPC stay resident.
+  native children, and protects pending provider requests and questions. An app-server launched
+  with native resume deferred can be collected if it still confirms it has no loaded threads.
+  Loaded runtimes stay resident if the terminal-list RPC is unavailable.
 - OpenCode checks active executions and descendants. V1 checks PTYs; v2 also checks shell and
   inbox inventories. The shared server remains leased while a session vetoes collection.
 - Pi checks streaming, compaction, pending replies, and adapter-owned operations. Known native

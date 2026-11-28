@@ -824,7 +824,7 @@ test("pending plan approvals veto runtime collection", async () => {
   });
 });
 
-test.each(["child", "goal", "child goal", "terminal", "child terminal"])(
+test.each(["child", "goal", "child goal", "unknown child goal", "terminal", "child terminal"])(
   "keeps native %s work even when absent from the display window",
   async (kind) => {
     let busy = true;
@@ -857,8 +857,8 @@ test.each(["child", "goal", "child goal", "terminal", "child terminal"])(
         goal:
           busy &&
           (params as { threadId: string }).threadId ===
-            (kind === "child goal" ? "old-child" : "thread-1")
-            ? { status: "active" }
+            (kind.includes("child") ? "old-child" : "thread-1")
+            ? { status: kind.startsWith("unknown") ? "unknown" : "active" }
             : null,
       }),
     });

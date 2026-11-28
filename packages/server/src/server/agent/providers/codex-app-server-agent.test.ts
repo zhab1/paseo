@@ -2627,13 +2627,24 @@ describe("Codex app-server provider", () => {
   });
 
   test("reads an idle session without loading native context, then resumes on the next prompt", async () => {
+    let loaded: { data: string[]; nextCursor: string | null } = { data: [], nextCursor: null };
     const appServer = createFakeCodexAppServer({
       "thread/goal/get": () => ({ goal: null }),
       "thread/turns/list": () => ({ data: [{ id: "saved-turn", status: "completed" }] }),
-      "thread/loaded/list": () => ({ data: [] }),
-      "thread/resume": () => ({ thread: { id: "archived-thread-id" } }),
+      "thread/loaded/list": () => loaded,
+      "thread/resume": () => {
+        loaded = { data: ["archived-thread-id"], nextCursor: null };
+        return { thread: { id: "archived-thread-id" } };
+      },
+      "thread/backgroundTerminals/list": () => {
+        if (!loaded.data.includes("archived-thread-id")) {
+          throw new CodexAppServerRpcError("thread not loaded", -32600, undefined);
+        }
+        return { data: [], nextCursor: null };
+      },
       "thread/read": () => ({
         thread: {
+          status: { type: loaded.data.includes("archived-thread-id") ? "idle" : "notLoaded" },
           turns: [
             {
               id: "saved-turn",
@@ -2663,7 +2674,20 @@ describe("Codex app-server provider", () => {
         [],
       );
 
+      expect(await session.canStopRuntime?.()).toBe(true);
+      expect(
+        appServer
+          .requests()
+          .some((request) => request.method === "thread/backgroundTerminals/list"),
+      ).toBe(false);
+      loaded = { data: [], nextCursor: "next" };
+      expect(await session.canStopRuntime?.()).toBe(false);
+      loaded = { data: ["unexpected-child"], nextCursor: null };
+      expect(await session.canStopRuntime?.()).toBe(false);
+      loaded = { data: [], nextCursor: null };
+
       await session.startTurn("Continue");
+      expect(await session.canStopRuntime?.()).toBe(false);
       const resume = appServer
         .requests()
         .findIndex((request) => request.method === "thread/resume");
