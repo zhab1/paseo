@@ -1,4 +1,4 @@
-import { chmodSync, mkdirSync, rmSync } from "node:fs";
+import { mkdir, open, rm } from "node:fs/promises";
 import { dirname } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { timelineItemIdentity } from "@getpaseo/protocol/timeline-identity";
@@ -17,12 +17,33 @@ import {
 export class TimelineCache {
   readonly db: DatabaseSync;
 
-  constructor(path: string) {
-    mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
+  static async create(path: string): Promise<TimelineCache> {
+    await mkdir(dirname(path), { recursive: true, mode: 0o700 });
     // No cache data survives a worker. Recreate even an interrupted/corrupt file.
-    rmSync(path, { force: true });
-    this.db = new DatabaseSync(path);
-    chmodSync(path, 0o600);
+    await rm(path, { force: true });
+    // Reserve a private file before SQLite opens it, independently of the worker's umask.
+    const file = await open(path, "wx", 0o600);
+    let db: DatabaseSync | undefined;
+    try {
+      try {
+        await file.chmod(0o600);
+      } finally {
+        await file.close();
+      }
+      db = new DatabaseSync(path);
+      return new TimelineCache(db);
+    } catch (error) {
+      try {
+        db?.close();
+      } finally {
+        await rm(path, { force: true });
+      }
+      throw error;
+    }
+  }
+
+  private constructor(db: DatabaseSync) {
+    this.db = db;
     // A worker owns this cache; epochs and projections are rebuilt after restart.
     this.db.exec(`
       PRAGMA cache_size = -1024;

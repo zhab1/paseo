@@ -1022,7 +1022,9 @@ export async function createPaseoDaemon(
     if (git) configureGitProcessPolicy(git);
   });
   const initialAgentManagerState = providerSnapshotManager.getAgentManagerProviderState();
-  const timelineCache = new TimelineCache(path.join(config.paseoHome, "cache", "timeline.sqlite"));
+  const timelineCache = await TimelineCache.create(
+    path.join(config.paseoHome, "cache", "timeline.sqlite"),
+  );
   const agentManager = new AgentManager({
     timelineCache,
     pluginLifecycle: pluginRuntime,
