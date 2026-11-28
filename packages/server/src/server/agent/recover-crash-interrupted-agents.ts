@@ -10,13 +10,15 @@ export async function recoverCrashInterruptedAgents(input: {
   agentStorage: AgentStorage;
   logger: Logger;
 }): Promise<void> {
+  const registered = new Set(input.agentManager.getRegisteredProviderIds());
   const interrupted = input.records.filter(
     (record) =>
-      record.provider === "codex" &&
       record.lastStatus === "running" &&
       !record.archivedAt &&
-      record.persistence?.provider === "codex" &&
-      record.persistence.sessionId.trim().length > 0,
+      record.persistence?.provider === record.provider &&
+      record.persistence.sessionId.trim().length > 0 &&
+      registered.has(record.provider) &&
+      input.agentManager.adapterOf(record.provider) === "codex",
   );
 
   if (interrupted.length === 0) return;

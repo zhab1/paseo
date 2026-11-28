@@ -1414,6 +1414,17 @@ export class HubRelationshipHarness {
     await this.startDaemon();
   }
 
+  crashRecoveryTrace(): string[] {
+    const phases = [
+      ["Recovering crash-interrupted Codex agents", "started"],
+      ["Crash-interrupted Codex agent recovered", "resumed"],
+      ["Failed to recover crash-interrupted Codex agent", "failed"],
+    ] as const;
+    return phases.flatMap(([message, phase]) =>
+      this.logs.some((line) => line.includes(message)) ? [phase] : [],
+    );
+  }
+
   async shutdownDaemon(): Promise<void> {
     await this.stopDaemon();
   }

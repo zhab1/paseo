@@ -7189,7 +7189,7 @@ export class AgentManager {
   }
 
   /** The adapter a provider id runs on: a custom provider is named by the one it extends. */
-  private adapterOf(provider: AgentProvider): AgentProvider {
+  adapterOf(provider: AgentProvider): AgentProvider {
     return resolveAdapter({
       provider,
       extendsOf: (id) => this.providerDefinitions.get(id)?.derivedFromProviderId,
