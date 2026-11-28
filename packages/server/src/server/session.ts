@@ -81,7 +81,6 @@ import {
   buildConfigOverrides,
   isStoredAgentProviderAvailable,
   resolveStoredAgentUpdatedAt,
-  toAgentPersistenceHandle,
 } from "./persistence-hooks.js";
 import { ensureAgentLoaded, ensureUnarchivedAgentLoaded } from "./agent/agent-loading.js";
 import {
@@ -5499,7 +5498,6 @@ export class Session {
       let snapshot: ManagedAgent;
       const existing = this.agentManager.getAgent(agentId);
       if (existing) {
-        await this.interruptAgentIfRunning(agentId);
         snapshot = await this.agentManager.reloadAgentSession(agentId, undefined, {
           rehydrateFromDisk: true,
         });
@@ -5512,7 +5510,7 @@ export class Session {
         if (!isStoredAgentProviderAvailable(record, registeredProviderIds)) {
           throw new Error(`Agent ${agentId} references unavailable provider '${record.provider}'`);
         }
-        if (!toAgentPersistenceHandle(registeredProviderIds, record.persistence)) {
+        if (!this.agentManager.getStoredAgentPersistence(record)) {
           throw new Error(`Agent ${agentId} cannot be refreshed because it lacks persistence`);
         }
         // Share the loader's per-agent in-flight operation with timeline fetches.

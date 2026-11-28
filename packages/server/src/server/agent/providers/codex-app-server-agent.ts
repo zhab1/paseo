@@ -5584,6 +5584,15 @@ export class CodexAppServerAgentSession implements AgentSession {
         this.pendingForegroundTurnIdentification.resolve(acceptedTurn.id);
         this.pendingForegroundTurnIdentification = null;
         this.emitEvent({ type: "turn_started", provider: CODEX_PROVIDER, turnId: acceptedTurn.id });
+        if (!this.savedCurrentThreadId()) {
+          // A join may have no start notification to establish persistence.
+          void this.recoverPersistence().catch((err: unknown) => {
+            this.logger.debug(
+              { err },
+              "Could not verify Codex thread persistence after turn start",
+            );
+          });
+        }
       }
       return { turnId };
     } catch (error) {
@@ -6215,6 +6224,33 @@ export class CodexAppServerAgentSession implements AgentSession {
           : {}),
       },
     };
+  }
+
+  async recoverPersistence(): Promise<"saved" | "unsaved" | "unknown"> {
+    if (this.savedCurrentThreadId()) return "saved";
+    const client = this.client;
+    const threadId = this.currentThreadId;
+    if (!client || !threadId) return "unknown";
+
+    // Ask the process that owns this root. A loaded thread without a rollout
+    // is not yet resumable by another process.
+    const response = toObjectRecord(
+      await client.request("thread/read", { threadId, includeTurns: false }, 5_000),
+    );
+    const thread = toObjectRecord(response?.thread);
+    if (this.savedCurrentThreadId()) return "saved";
+    if (
+      this.client !== client ||
+      this.currentThreadId !== threadId ||
+      thread?.id !== threadId ||
+      Object.hasOwn(toObjectRecord(thread.source) ?? {}, "subAgent")
+    ) {
+      return "unknown";
+    }
+    if (thread.path === null) return "unsaved";
+    if (typeof thread.path !== "string" || !thread.path) return "unknown";
+    this.markCurrentThreadSaved(threadId);
+    return "saved";
   }
 
   private savedCurrentThreadId(): string | null {
@@ -7833,9 +7869,9 @@ export class CodexAppServerAgentSession implements AgentSession {
       this.emitSubAgentActivityUpdate(subAgentCallId, "running", { reopen: true });
       return;
     }
+    this.markCurrentThreadSaved(parsed.threadId);
     const previousTurnId = this.currentTurnId;
     if (previousTurnId === parsed.turnId) return;
-    this.markCurrentThreadSaved(parsed.threadId);
     const pendingIdentification = this.pendingForegroundTurnIdentification;
     if (
       !pendingIdentification &&
