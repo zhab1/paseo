@@ -1702,6 +1702,8 @@ test.each(["reject", "stall"] as const)(
       expect(child!.exitCode !== null || child!.signalCode !== null).toBe(true);
       expect((await handle.daemon.agentStorage.get(agent.id))?.lastStatus).toBe("closed");
       expect(handle.daemon.agentManager.getAgent(agent.id)).toBeNull();
+      await peerRun;
+      expect(handle.daemon.agentManager.getAgent(peer.id)).toBeNull();
       expect((await handle.daemon.agentStorage.get(peer.id))?.lastStatus).toBe("running");
     } finally {
       finishStream();

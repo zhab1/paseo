@@ -1,5 +1,7 @@
 import {
   openCodexHistory,
+  readCodexHistoryMetadata,
+  type CodexHistoryMetadata,
   CodexHistoryCursorSchema,
   type CodexHistoryCursor,
 } from "./codex/history-reader.js";
@@ -2511,12 +2513,14 @@ async function loadCodexThreadHistoryTimeline(params: {
   cwd: string | null;
   throughTurnId?: string;
   cursor?: CodexHistoryCursor;
+  metadata?: CodexHistoryMetadata;
 }): Promise<CodexThreadHistoryProjection> {
   const history = await openCodexHistory(
     params.client,
     params.threadId,
     params.throughTurnId,
     params.cursor,
+    params.metadata,
   );
   const { groups, errorTurnIds } = await readCodexHistoryGroups(history, params.cwd, params.cursor);
   const timeline: PersistedTimelineEntry[] = [];
@@ -4940,7 +4944,11 @@ export class CodexAppServerAgentSession implements AgentSession {
       const state = this.subAgentCallsByCallId.get(toolCall.callId);
       if (!state?.childThreadIds.has(childThreadId)) continue;
 
-      const history = await this.readOrDeferSubAgentHistory(client, childThreadId);
+      const history = await this.readOrDeferSubAgentHistory(
+        client,
+        childThreadId,
+        legacyCollaboration,
+      );
       this.restorePersistedSubAgentStatus(state, toolCall, history.status, legacyCollaboration);
       const childRoutes = new Map(
         (descendants.get(childThreadId) ?? []).map((route) => [route.childThreadId, route]),
@@ -4971,43 +4979,55 @@ export class CodexAppServerAgentSession implements AgentSession {
   private async readOrDeferSubAgentHistory(
     client: CodexAppServerClientLike,
     childThreadId: string,
+    legacyCollaboration: boolean,
   ): Promise<{
     status: CodexHistoryStatus | null;
     timeline: readonly PersistedTimelineEntry[];
     routes: readonly PersistedSubAgentRoute[];
   }> {
-    const childTurn = await readCodexLatestTurn(client, childThreadId).catch((error) => {
-      this.logger.trace(
-        { err: error, childThreadId },
-        "Failed to read persisted Codex child status",
-      );
-      return null;
-    });
-    const status = childTurn?.latestStatus ?? null;
-    if (childTurn?.lastTurnId && status !== "running") {
+    // A rewound parent may have recorded a terminal child before the child resumed.
+    const metadata = legacyCollaboration
+      ? await readCodexHistoryMetadata(client, childThreadId).catch((error) => {
+          this.logger.trace({ err: error, childThreadId }, "Failed to read Codex child metadata");
+          return undefined;
+        })
+      : undefined;
+    const active = toObjectRecord(metadata?.status)?.type === "active";
+    const childTurn = active
+      ? null
+      : await readCodexLatestTurn(client, childThreadId).catch((error) => {
+          this.logger.trace(
+            { err: error, childThreadId },
+            "Failed to read persisted Codex child status",
+          );
+          return null;
+        });
+    if (childTurn?.lastTurnId && childTurn.latestStatus !== "running") {
       // Freeze the saved history boundary while subsequent turns stream normally.
       this.deferredSubagentTurns.set(childThreadId, childTurn.lastTurnId);
-      return { status, timeline: [], routes: [] };
+      return { status: childTurn.latestStatus, timeline: [], routes: [] };
     }
-    try {
-      const history = await loadCodexThreadHistoryTimeline({
-        client,
-        threadId: childThreadId,
-        cwd: this.config.cwd ?? null,
-      });
-      this.rememberOlderHistoryCursor(childThreadId, history.nextCursor);
-      return {
-        status: status ?? history.latestTurnStatus,
-        timeline: history.timeline,
-        routes: history.subAgentRoutes,
-      };
-    } catch (error) {
+    const history = await loadCodexThreadHistoryTimeline({
+      client,
+      threadId: childThreadId,
+      cwd: this.config.cwd ?? null,
+      metadata,
+    }).catch((error) => {
       this.logger.trace(
         { err: error, childThreadId },
         "Failed to load persisted Codex child history",
       );
-      return { status, timeline: [], routes: [] };
-    }
+      return null;
+    });
+    if (history) this.rememberOlderHistoryCursor(childThreadId, history.nextCursor);
+    const restored = history ?? { latestTurnStatus: null, timeline: [], subAgentRoutes: [] };
+    const status = active ? "running" : (childTurn?.latestStatus ?? restored.latestTurnStatus);
+    return {
+      // An unfinished on-disk turn alone does not prove a legacy child is still active.
+      status: legacyCollaboration && !active && status === "running" ? null : status,
+      timeline: restored.timeline,
+      routes: restored.subAgentRoutes,
+    };
   }
 
   private restorePersistedSubAgentStatus(

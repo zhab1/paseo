@@ -2,6 +2,8 @@ import { describe, expect, test, vi } from "vitest";
 import { CodexAppServerAgentSession } from "../codex-app-server-agent.js";
 import { createTestLogger } from "../../../../test-utils/test-logger.js";
 import { createFakeCodexAppServer } from "./test-utils/fake-app-server.js";
+import { pagedHistoryRequest } from "./test-utils/paged-history.js";
+import type { AgentStreamEvent } from "../../agent-sdk-types.js";
 
 function collab(tool: string, states: Record<string, string>, id = tool) {
   return {
@@ -24,32 +26,63 @@ interface ChildHistory {
   turnProbe?: "supported" | "unsupported";
 }
 
-async function replay(items: unknown[], children: Record<string, ChildHistory> = {}) {
-  const appServer = createFakeCodexAppServer({
-    "thread/read": (params) => {
-      const { threadId, includeTurns } = params as { threadId: string; includeTurns: boolean };
-      const child = children[threadId];
-      const turns = threadId === "parent" ? [{ items }] : (child?.turns ?? []);
-      return {
-        thread: {
-          status: child?.status,
-          historyMode: child?.historyMode,
-          turns: includeTurns ? turns : [],
-        },
-      };
-    },
-    "thread/items/list": () => ({ data: [], nextCursor: null }),
+function createReplayAppServer(
+  items: unknown[],
+  children: Record<string, ChildHistory>,
+  beforeMetadata?: (threadId: string) => Promise<void>,
+) {
+  const history = Object.fromEntries(
+    Object.entries({
+      ...children,
+      parent: { turns: [{ status: "completed", items }] },
+    }).map(([id, { turns, ...thread }]) => [
+      id,
+      { ...thread, turns: turns.map((turn, index) => ({ ...turn, id: `turn-${index}` })) },
+    ]),
+  );
+  const pages = pagedHistoryRequest(async (method, params) => {
+    if (method !== "thread/read") throw new Error(`Unexpected history request: ${method}`);
+    const { threadId } = params as { threadId: string };
+    await beforeMetadata?.(threadId);
+    return { thread: history[threadId] ?? { turns: [] } };
+  });
+  return createFakeCodexAppServer({
+    "thread/read": (params) => pages("thread/read", params),
+    "thread/items/list": (params) => pages("thread/items/list", params),
     "thread/turns/list": (params) => {
-      const child = children[(params as { threadId: string }).threadId];
-      if (child?.turnProbe !== "supported") throw new Error("method not supported");
-      return { data: child.turns.slice(-1) };
+      const { threadId, limit, sortDirection, itemsView } = params as {
+        threadId: string;
+        limit: number;
+        sortDirection: string;
+        itemsView: string;
+      };
+      if (limit === 1 && sortDirection === "desc" && itemsView === "notLoaded") {
+        if (children[threadId]?.turnProbe === "unsupported")
+          throw new Error("method not supported");
+        const latest = history[threadId]?.turns.at(-1);
+        const data = latest ? [{ id: latest.id, status: latest.status }] : [];
+        return { data, nextCursor: null };
+      }
+      return pages("thread/turns/list", params);
     },
   });
+}
+
+async function replay(
+  items: unknown[],
+  children: Record<string, ChildHistory> = {},
+  afterReplay?: (session: CodexAppServerAgentSession) => Promise<void>,
+) {
+  const servers: ReturnType<typeof createReplayAppServer>[] = [];
   const session = new CodexAppServerAgentSession(
     { provider: "codex", cwd: process.cwd(), modeId: "full-access" },
     { sessionId: "parent" },
     createTestLogger(),
-    async () => appServer.child,
+    async () => {
+      const server = createReplayAppServer(items, children);
+      servers.push(server);
+      return server.child;
+    },
     {},
     false,
     false,
@@ -61,35 +94,52 @@ async function replay(items: unknown[], children: Record<string, ChildHistory> =
     await session.connect();
     const history = await Array.fromAsync(session.streamHistory());
     for (const [threadId, child] of Object.entries(children)) {
-      // Status is recovered from the history we already read for this child.
-      expect(
-        appServer
-          .requests()
-          .flatMap(({ method, params }) =>
-            method === "thread/read" && (params as { threadId: string }).threadId === threadId
-              ? [(params as { includeTurns: boolean }).includeTurns]
-              : [],
-          ),
-      ).toEqual(child.historyMode === "paginated" ? [false] : [false, true]);
-      expect(
-        appServer
-          .requests()
-          .filter(
-            ({ method, params }) =>
-              method === "thread/turns/list" &&
-              (params as { threadId: string }).threadId === threadId,
-          ),
-      ).toMatchObject(
-        child.turnProbe
-          ? [{ params: { threadId, limit: 1, itemsView: "notLoaded", sortDirection: "desc" } }]
-          : [],
+      const requests = servers[0]
+        .requests()
+        .filter(
+          ({ params }) => (params as { threadId?: string } | undefined)?.threadId === threadId,
+        );
+      if (requests.length === 0) continue;
+      expect(requests.filter(({ method }) => method === "thread/read")).toMatchObject([
+        { params: { threadId, includeTurns: false } },
+      ]);
+      const probes = requests.filter(
+        ({ method, params }) =>
+          method === "thread/turns/list" && (params as { limit: number }).limit === 1,
       );
+      expect(probes.length).toBeLessThanOrEqual(1);
+      if (child.turnProbe) {
+        expect(probes).toMatchObject([
+          { params: { threadId, limit: 1, itemsView: "notLoaded", sortDirection: "desc" } },
+        ]);
+      }
+      if (
+        child.status?.type !== "active" &&
+        child.turnProbe !== "unsupported" &&
+        child.turns.length > 0
+      ) {
+        expect(requests.filter(({ method }) => method === "thread/items/list")).toEqual([]);
+      }
     }
+    await afterReplay?.(session);
     return history;
   } finally {
     await session.close();
-    appServer.assertNoErrors();
+    for (const server of servers) server.assertNoErrors();
   }
+}
+
+async function expectDeferredNestedStatus(session: CodexAppServerAgentSession) {
+  const events: AgentStreamEvent[] = [];
+  session.subscribe((event) => events.push(event));
+  expect(await session.getProviderSubagentHistory("first")).toMatchObject([
+    { item: { callId: "spawn-nested", status: "canceled" } },
+  ]);
+  expect(events.filter((event) => event.type === "provider_subagent")).toMatchObject([
+    {
+      event: { type: "upsert", id: "nested", parentSubagentId: "first", status: "canceled" },
+    },
+  ]);
 }
 
 describe("Codex collaboration history", () => {
@@ -148,22 +198,16 @@ describe("Codex collaboration history", () => {
 
   test("keeps a live completion received while the child history is loading", async () => {
     const reading = Promise.withResolvers<void>();
-    const childReply = Promise.withResolvers<unknown>();
-    const appServer = createFakeCodexAppServer({
-      "thread/read": (params) => {
-        const { threadId, includeTurns } = params as { threadId: string; includeTurns: boolean };
-        if (!includeTurns) return { thread: {} };
-        if (threadId === "parent") {
-          return {
-            thread: {
-              turns: [{ items: [collab("spawnAgent", { first: "pendingInit" }, "spawn-first")] }],
-            },
-          };
-        }
+    const childReply = Promise.withResolvers<void>();
+    const appServer = createReplayAppServer(
+      [collab("spawnAgent", { first: "pendingInit" }, "spawn-first")],
+      { first: { status: { type: "active" }, turns: [] } },
+      async (threadId) => {
+        if (threadId !== "first") return;
         reading.resolve();
-        return childReply.promise;
+        await childReply.promise;
       },
-    });
+    );
     const session = new CodexAppServerAgentSession(
       { provider: "codex", cwd: process.cwd(), modeId: "full-access" },
       { sessionId: "parent" },
@@ -181,14 +225,14 @@ describe("Codex collaboration history", () => {
         completed.resolve();
       }
     });
+    const connecting = session.connect();
     try {
-      await session.connect();
-      const restoring = Array.fromAsync(session.streamHistory());
       await reading.promise;
       appServer.completeTurn({ threadId: "first" });
       await completed.promise;
-      childReply.resolve({ thread: { status: { type: "active" }, turns: [] } });
-      const history = await restoring;
+      childReply.resolve();
+      await connecting;
+      const history = await Array.fromAsync(session.streamHistory());
       expect(
         history
           .flatMap((event) =>
@@ -202,7 +246,9 @@ describe("Codex collaboration history", () => {
         { item: { callId: "spawn-first", status: "completed" } },
       ]);
     } finally {
+      childReply.resolve();
       await session.close();
+      await connecting.catch(() => undefined);
       appServer.assertNoErrors();
     }
   });
@@ -255,28 +301,24 @@ describe("Codex collaboration history", () => {
     ]);
   });
 
-  test("settles a nested child's own card and descriptor", async () => {
-    const history = await replay([collab("spawnAgent", { first: "pendingInit" }, "spawn-first")], {
-      first: {
-        turns: [
-          {
-            status: "completed",
-            items: [collab("spawnAgent", { nested: "pendingInit" }, "spawn-nested")],
-          },
-        ],
+  test("settles a nested child's own card and descriptor when its deferred parent history opens", async () => {
+    const history = await replay(
+      [collab("spawnAgent", { first: "pendingInit" }, "spawn-first")],
+      {
+        first: {
+          turns: [
+            {
+              status: "completed",
+              items: [collab("spawnAgent", { nested: "pendingInit" }, "spawn-nested")],
+            },
+          ],
+        },
+        nested: { turns: [{ status: "interrupted" }] },
       },
-      nested: { turns: [{ status: "interrupted" }] },
-    });
+      expectDeferredNestedStatus,
+    );
     expect(history.filter((event) => event.type === "provider_subagent")).toMatchObject([
       { event: { type: "upsert", id: "first", status: "completed" } },
-      {
-        event: {
-          type: "timeline",
-          id: "first",
-          item: { callId: "spawn-nested", status: "canceled" },
-        },
-      },
-      { event: { type: "upsert", id: "nested", parentSubagentId: "first", status: "canceled" } },
     ]);
   });
 

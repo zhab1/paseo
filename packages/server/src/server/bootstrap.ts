@@ -2108,6 +2108,7 @@ export async function createPaseoDaemon(
     detachAgentStoragePersistence();
     await agentStorage.flush().catch(() => undefined);
     await agentProviderRuntime.shutdown();
+    agentManager.releaseUnclosedAgentsForShutdown();
     if (shutdownFlushTimedOut) {
       await withTimeout({
         promise: agentManager.flushForShutdown(),

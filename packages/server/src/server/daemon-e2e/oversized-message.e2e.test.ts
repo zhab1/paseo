@@ -59,7 +59,7 @@ describe("a message larger than the daemon accepts", () => {
   }, 30000);
 });
 
-test("a direct client receives progress before its large timeline page completes", async () => {
+test("a direct client receives bounded progress while paging a large timeline", async () => {
   const agent = await ctx.client.createAgent({ provider: "claude", cwd, title: "Large timeline" });
   const text = "Timeline entry ".repeat(8 * 1024);
   for (let row = 0; row < 8; row++) {
@@ -88,18 +88,31 @@ test("a direct client receives progress before its large timeline page completes
   try {
     await client.connect();
     receivedMessageSizes.length = 0;
-    const timeline = await client.fetchAgentTimeline(agent.id, {
+    let page = await client.fetchAgentTimeline(agent.id, {
       direction: "tail",
       limit: 40,
       wholeTurns: true,
     });
-    expect(timeline.entries).toHaveLength(8);
-    for (const { item } of timeline.entries) {
+    const entries = [...page.entries];
+    for (let requests = 1; page.hasOlder; requests++) {
+      expect(requests).toBeLessThan(8);
+      expect(receivedMessageSizes.length).toBeGreaterThan(0);
+      const before = page.startCursor!;
+      page = await client.fetchAgentTimeline(agent.id, {
+        direction: "before",
+        cursor: before,
+        limit: 40,
+        wholeTurns: true,
+      });
+      expect(page.endCursor?.seq).toBe(before.seq - 1);
+      entries.unshift(...page.entries);
+    }
+    expect(entries.map(({ seqStart }) => seqStart)).toEqual([1, 2, 3, 4, 5, 6, 7, 8]);
+    for (const { item } of entries) {
       expect(item.type === "user_message" && item.text === text).toBe(true);
     }
-    // The client can only observe liveness when a whole WebSocket message arrives.
-    // A single message carrying the entire page hides progress on slow links.
-    expect(Math.max(...receivedMessageSizes)).toBeLessThanOrEqual(512 * 1024);
+    // The client observes liveness once it receives a complete WebSocket message.
+    expect(Math.max(...receivedMessageSizes)).toBeLessThanOrEqual(200 * 1024);
   } finally {
     await client.close();
   }
