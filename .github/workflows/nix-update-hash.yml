@@ -23,6 +23,7 @@ permissions:
 
 jobs:
   update-hash:
+    if: ${{ toJSON(github.event.repository.fork) == 'false' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/create-github-app-token@v1
