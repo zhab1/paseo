@@ -5,7 +5,7 @@ import { readCodexDescendantIds } from "./codex/thread-graph.js";
 import type { ChildProcessWithoutNullStreams } from "node:child_process";
 import { EventEmitter } from "node:events";
 import { type Dirent, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { mkdtemp } from "node:fs/promises";
+import { mkdtemp, realpath } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { PassThrough } from "node:stream";
@@ -112,6 +112,7 @@ import { AgentManager } from "../agent-manager.js";
 import { ensureAgentLoaded } from "../agent-loading.js";
 import { toStoredAgentRecord } from "../agent-projections.js";
 import { AgentStorage } from "../agent-storage.js";
+import { setAgentModeCommand } from "../lifecycle-command.js";
 import { buildProviderRegistry } from "../provider-registry.js";
 
 interface CollaborationModeRecord {
@@ -699,19 +700,33 @@ function codexAgentItem(text: string) {
 
 // An AgentManager over a real Codex provider whose every spawn gets a fresh fake
 // app-server serving `threads` from thread/read.
-function createReopenableCodexAgent(threads: Record<string, unknown[]>, registry?: AgentStorage) {
+function createReopenableCodexAgent(
+  threads: Record<string, unknown[]>,
+  registry?: AgentStorage,
+  options?: {
+    workspace?: string;
+    appServerHandlers?: Parameters<typeof createFakeCodexAppServer>[0];
+  },
+) {
   const appServers: FakeCodexAppServer[] = [];
-  const provider = new CodexAppServerAgentClient(createTestLogger(), undefined, {
+  const workspace = options?.workspace;
+  const runtimeSettings = workspace
+    ? { env: { CODEX_HOME: path.join(workspace, "codex") } }
+    : undefined;
+  const provider = new CodexAppServerAgentClient(createTestLogger(), runtimeSettings, {
     appServerProcess: createFakeCodexAppServerProcess(() => {
       const appServer = createFakeCodexAppServer({
         "thread/read": (params) => {
           const { threadId } = params as { threadId: string };
-          return { thread: { id: threadId, turns: threads[threadId] ?? [] } };
+          return {
+            thread: { id: threadId, status: { type: "idle" }, turns: threads[threadId] ?? [] },
+          };
         },
         "thread/turns/list": (params) => {
           const { threadId } = params as { threadId: string };
           return { data: (threads[threadId] ?? []).slice(-1), nextCursor: null };
         },
+        ...options?.appServerHandlers,
       });
       appServers.push(appServer);
       return appServer.child;
@@ -742,7 +757,7 @@ function createReopenableCodexAgent(threads: Record<string, unknown[]>, registry
   });
   const agentId = "00000000-0000-4000-8000-000000000001";
   const handle = { provider: "codex", sessionId: "saved-thread" };
-  const config = createConfig({ cwd: process.cwd() });
+  const config = createConfig({ cwd: workspace ?? process.cwd() });
 
   async function open(): Promise<void> {
     await manager.resumeAgentFromPersistence(handle, config, agentId);
@@ -1405,23 +1420,94 @@ describe("Codex app-server provider", () => {
     ]);
   });
 
-  test("setMode falls back to next-turn policy when thread settings are unsupported", async () => {
-    const session = createSession({ modeId: "auto" });
-    session.activeForegroundTurnId = null;
-    session.client = {
-      request: vi.fn(async () => {
-        throw new CodexAppServerRpcError(
-          "Invalid request: unknown variant `thread/settings/update`, expected one of `thread/start`",
-          -32600,
-          undefined,
-        );
-      }),
-    };
+  test("reports incomplete native mode updates through the agent settings command", async () => {
+    const rejectedThreads = new Set(["saved-thread", "rejected-child"]);
+    const codex = createReopenableCodexAgent({}, undefined, {
+      appServerHandlers: {
+        "thread/settings/update": (params) => {
+          const { threadId } = params as { threadId: string };
+          if (!rejectedThreads.has(threadId)) return {};
+          return { __jsonRpcError: { code: -32602, message: "Settings rejected" } };
+        },
+      },
+    });
+    const { manager, agentId } = codex;
+    const changeMode = () =>
+      setAgentModeCommand({ agentManager: manager }, { agentId, modeId: "read-only" });
+    try {
+      const { session } = await manager.resumeAgentFromPersistence(
+        codex.handle,
+        codex.config,
+        agentId,
+      );
+      if (!session) throw new Error("Expected a running agent session");
+      await expect(session.getRuntimeInfo()).resolves.toMatchObject({ modeId: "auto" });
 
-    await expect(session.setMode("full-access")).resolves.toBeUndefined();
-    await expect(session.getCurrentMode()).resolves.toBe("full-access");
-    expect(session.client.request).toHaveBeenCalledOnce();
+      await expect(changeMode()).rejects.toThrow("Settings rejected");
+      expect(manager.getAgent(agentId)?.currentModeId).toBe("auto");
+      await expect(session.getCurrentMode()).resolves.toBe("auto");
+      await expect(session.getRuntimeInfo()).resolves.toMatchObject({ modeId: "auto" });
+
+      rejectedThreads.delete("saved-thread");
+      const runtime = codex.latestAppServer();
+      for (const child of ["updated-child", "rejected-child"]) {
+        const registered = waitForProviderSubagent(session, child);
+        runtime.startsSubAgent({
+          callId: `spawn-${child}`,
+          threadId: child,
+          agentPath: `/root/${child}`,
+          parentThreadId: "saved-thread",
+        });
+        await registered;
+      }
+
+      await expect(changeMode()).resolves.toMatchObject({
+        modeId: "read-only",
+        notice: { type: "warning", message: expect.stringMatching(/1 of 2 running subagents/) },
+      });
+      expect(manager.getAgent(agentId)?.currentModeId).toBe("read-only");
+      await expect(session.getRuntimeInfo()).resolves.toMatchObject({ modeId: "read-only" });
+      expect(
+        runtime
+          .requests()
+          .filter((request) => request.method === "thread/settings/update")
+          .map((request) => request.params),
+      ).toEqual(
+        ["saved-thread", "saved-thread", "updated-child", "rejected-child"].map((threadId) =>
+          expect.objectContaining({ threadId, sandboxPolicy: { type: "readOnly" } }),
+        ),
+      );
+    } finally {
+      await codex.close();
+    }
   });
+
+  test.each([
+    { activeTurn: null, notice: undefined },
+    {
+      activeTurn: "test-turn",
+      notice: { type: "warning", message: "Permission mode applies next turn" },
+    },
+  ])(
+    "setMode keeps the unsupported-method fallback with active turn $activeTurn",
+    async ({ activeTurn, notice }) => {
+      const session = createSession({ modeId: "auto" });
+      session.activeForegroundTurnId = activeTurn;
+      session.client = {
+        request: vi.fn(async () => {
+          throw new CodexAppServerRpcError(
+            "Invalid request: unknown variant `thread/settings/update`, expected one of `thread/start`",
+            -32600,
+            undefined,
+          );
+        }),
+      };
+
+      await expect(session.setMode("full-access")).resolves.toEqual(notice);
+      await expect(session.getCurrentMode()).resolves.toBe("full-access");
+      expect(session.client.request).toHaveBeenCalledOnce();
+    },
+  );
 
   test.each(["auto_review", "guardian_subagent"])(
     "parses %s thread/start response as auto-review mode",
@@ -3617,6 +3703,160 @@ describe("Codex app-server provider", () => {
       ).toHaveLength(1);
     } finally {
       if (codex.manager.getAgent(codex.agentId)) await codex.manager.closeAgent(codex.agentId);
+      await storage.flush();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("persists an effort-only change from warm runtime info and uses it after reopening", async () => {
+    const dir = await mkdtemp(path.join(tmpdir(), "codex-effort-setting-"));
+    const storageDir = path.join(dir, "agents");
+    const logger = createTestLogger();
+    const storage = new AgentStorage(storageDir, logger);
+    const { manager, agentId, handle, config, latestAppServer, close } = createReopenableCodexAgent(
+      {},
+      storage,
+      { workspace: dir },
+    );
+    const newSettings = { model: "gpt-5.4", thinkingOptionId: "high" };
+    try {
+      const initialAgent = await manager.resumeAgentFromPersistence(
+        handle,
+        { ...config, thinkingOptionId: "low" },
+        agentId,
+      );
+      await expect(initialAgent.session?.getRuntimeInfo()).resolves.toMatchObject({
+        model: newSettings.model,
+        thinkingOptionId: "low",
+      });
+
+      await manager.setAgentThinkingOption(agentId, "high");
+      expect(manager.getAgent(agentId)?.runtimeInfo).toMatchObject(newSettings);
+      await expect(initialAgent.session?.getRuntimeInfo()).resolves.toMatchObject(newSettings);
+      await manager.flush();
+      const disk = new AgentStorage(storageDir, logger);
+      expect((await disk.get(agentId))?.config).toMatchObject(newSettings);
+
+      await manager.closeAgent(agentId);
+      const reopened = await ensureAgentLoaded(agentId, {
+        agentManager: manager,
+        agentStorage: new AgentStorage(storageDir, logger),
+        logger,
+      });
+      expect(reopened.runtimeInfo).toMatchObject(newSettings);
+      const runtime = latestAppServer();
+      const run = manager.runAgent(agentId, "Test saved effort");
+      const turn = await runtime.waitForTurnStart();
+      runtime.startsTurn({ threadId: "saved-thread", turnId: "settings-turn" });
+      runtime.completeTurn({ threadId: "saved-thread" });
+      await run;
+      expect(turn).toMatchObject({
+        threadId: "saved-thread",
+        model: newSettings.model,
+        effort: "high",
+      });
+    } finally {
+      await close();
+      await storage.flush();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("recovers settings and commands after an incomplete idle close confirms writer exit", async () => {
+    const dir = await realpath(await mkdtemp(path.join(tmpdir(), "codex-idle-close-")));
+    const storageDir = path.join(dir, "agents");
+    const logger = createTestLogger();
+    const storage = new AgentStorage(storageDir, logger);
+    const codex = createReopenableCodexAgent({}, storage, { workspace: dir });
+    const { manager, agentId } = codex;
+    const listCommands = async () => {
+      const agent = await ensureAgentLoaded(agentId, {
+        agentManager: manager,
+        agentStorage: storage,
+        logger,
+      });
+      return agent.session?.listCommands?.();
+    };
+    try {
+      const initial = await manager.resumeAgentFromPersistence(codex.handle, codex.config, agentId);
+      const writer = codex.latestAppServer();
+      const kill = vi.spyOn(writer.child, "kill").mockReturnValue(true);
+      const [runtime] = manager.getRuntimeCleanupCandidates();
+      expect(runtime.isEligible()).toBe(true);
+      await expect(runtime.canStopRuntime?.()).resolves.toBe(true);
+
+      vi.useFakeTimers();
+      try {
+        const failed = expect(runtime.closeIfEligible(() => true)).rejects.toThrow(
+          "did not report exit after SIGKILL",
+        );
+        await vi.advanceTimersByTimeAsync(3_000);
+        await failed;
+      } finally {
+        vi.useRealTimers();
+      }
+      expect(kill).toHaveBeenCalledWith("SIGKILL");
+      expect(writer.child.exitCode).toBeNull();
+
+      const retryStarted = Promise.withResolvers<void>();
+      kill.mockImplementation(() => {
+        retryStarted.resolve();
+        return true;
+      });
+      vi.useFakeTimers();
+      try {
+        const commands = Promise.allSettled([listCommands()]);
+        await Promise.race([retryStarted.promise, commands]);
+        await vi.advanceTimersByTimeAsync(3_000);
+        expect(await commands).toEqual([{ status: "rejected", reason: expect.any(Error) }]);
+      } finally {
+        vi.useRealTimers();
+      }
+      expect(manager.getAgent(agentId)?.session).toBe(initial.session);
+      expect(codex.appServers).toHaveLength(1);
+      expect((await storage.get(agentId))?.persistence?.sessionId).toBe("saved-thread");
+
+      writer.child.exitCode = 0;
+      writer.child.emit("exit", 0, null);
+      const commands = listCommands();
+      const update = manager.setAgentThinkingOption(agentId, "high");
+      await expect(Promise.all([commands, update])).resolves.toEqual([
+        expect.arrayContaining([expect.objectContaining({ name: "compact" })]),
+        null,
+      ]);
+      expect(codex.appServers).toHaveLength(2);
+      const reopened = codex.latestAppServer();
+      await expect(reopened.waitForRequest("thread/resume")).resolves.toMatchObject({
+        threadId: "saved-thread",
+        cwd: dir,
+      });
+      expect(manager.getAgent(agentId)?.runtimeInfo).toMatchObject({
+        sessionId: "saved-thread",
+        model: "gpt-5.4",
+        thinkingOptionId: "high",
+      });
+
+      const run = manager.runAgent(agentId, "Test recovered runtime");
+      const turn = await reopened.waitForTurnStart();
+      reopened.startsTurn({ threadId: "saved-thread", turnId: "recovered-turn" });
+      reopened.completeTurn({ threadId: "saved-thread" });
+      await run;
+      expect(turn).toMatchObject({ threadId: "saved-thread", model: "gpt-5.4", effort: "high" });
+      await manager.flush();
+      const disk = new AgentStorage(storageDir, logger);
+      expect(await disk.get(agentId)).toMatchObject({
+        id: agentId,
+        cwd: dir,
+        persistence: { sessionId: "saved-thread" },
+        config: { thinkingOptionId: "high" },
+      });
+    } finally {
+      const first = codex.appServers[0];
+      if (first && first.child.exitCode === null) {
+        first.child.exitCode = 0;
+        first.child.emit("exit", 0, null);
+      }
+      await codex.close();
       await storage.flush();
       rmSync(dir, { recursive: true, force: true });
     }

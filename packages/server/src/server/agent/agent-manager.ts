@@ -997,6 +997,7 @@ export class AgentManager {
     { readonly openedAt: number }
   >();
   private readonly collectingRuntimes = new Set<string>();
+  private readonly incompleteIdleRuntimeCloses = new WeakSet<AgentSession>();
   private readonly lifecycleMutationTails = new Map<string, Promise<void>>();
   private readonly pendingCancellations = new Map<string, Promise<unknown>>();
   private readonly agentStreamCoalescer: AgentStreamCoalescer;
@@ -1726,6 +1727,22 @@ export class AgentManager {
     // Loading during reload must wait for the replacement, not resume another writer.
     await this.lifecycleMutationTails.get(agentId);
     await this.inFlightAgentCloses?.get(agentId)?.catch(() => undefined);
+    if (this.hasIncompleteIdleRuntimeClose(agentId)) {
+      await this.runLifecycleMutation(agentId, () =>
+        this.recoverIncompleteIdleRuntimeCloseUnlocked(agentId),
+      );
+    }
+  }
+
+  private hasIncompleteIdleRuntimeClose(agentId: string): boolean {
+    const session = this.agents.get(agentId)?.session;
+    return session !== undefined && this.incompleteIdleRuntimeCloses.has(session);
+  }
+
+  private async recoverIncompleteIdleRuntimeCloseUnlocked(agentId: string): Promise<void> {
+    if (!this.hasIncompleteIdleRuntimeClose(agentId)) return;
+    // Reload retries disposal and cannot resume the saved thread until the old writer exits.
+    await this.trackAgentRegistrationOperation(this.reloadAgentSessionInternal(agentId));
   }
 
   getTimelineItemCount(id: string): number {
@@ -2747,7 +2764,14 @@ export class AgentManager {
     // Retain ownership until shutdown succeeds. A failed close may still own a
     // native writer, so publishing a resumable closed snapshot would orphan it.
     this.usageSession(agentId);
-    await agent.session.close();
+    try {
+      await agent.session.close();
+    } catch (error) {
+      if (canClose && this.adapterOf(agent.provider) === "codex") {
+        this.incompleteIdleRuntimeCloses.add(agent.session);
+      }
+      throw error;
+    }
     await this.drainSessionEvents(agentId);
     // A close that outlived shutdown no longer owns the recoverable snapshot.
     if (this.agents.get(agentId) !== agent) return null;
@@ -3741,7 +3765,8 @@ export class AgentManager {
 
   private async findOutOfBandRecipient(agentId: string): Promise<ActiveManagedAgent | null> {
     const live = this.agents.get(agentId);
-    const collecting = this.collectingRuntimes.has(agentId);
+    const collecting =
+      this.collectingRuntimes.has(agentId) || this.hasIncompleteIdleRuntimeClose(agentId);
     if (live?.session && !collecting && !this.historySessions.has(live.session)) {
       return live;
     }
@@ -3931,6 +3956,9 @@ export class AgentManager {
 
   /** Inside the agent's lane: a history session is upgraded before anything is applied to it. */
   private async ensureInteractiveSessionUnlocked(agentId: string): Promise<ActiveManagedAgent> {
+    if (this.hasIncompleteIdleRuntimeClose(agentId)) {
+      await this.recoverIncompleteIdleRuntimeCloseUnlocked(agentId);
+    }
     const agent = this.requireSessionAgent(agentId);
     if (
       this.historySessions.has(agent.session) &&
@@ -4008,7 +4036,11 @@ export class AgentManager {
     options?: AgentRunOptions,
     promptStart?: ForegroundPromptStart,
   ): AsyncGenerator<AgentStreamEvent> {
-    if (this.collectingRuntimes.has(agentId) || (!this.agents.has(agentId) && this.registry))
+    if (
+      this.collectingRuntimes.has(agentId) ||
+      this.hasIncompleteIdleRuntimeClose(agentId) ||
+      (!this.agents.has(agentId) && this.registry)
+    )
       return this.streamAfterRuntimeCollection(agentId, prompt, options, promptStart);
     const existingAgent = this.requireSessionAgent(agentId);
     if (this.historySessions.has(existingAgent.session))
