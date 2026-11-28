@@ -33,6 +33,7 @@ const MetadataSchema = z.object({
     historyMode: z.string().optional(),
     name: z.string().nullable().optional(),
     preview: z.string().optional(),
+    status: z.unknown().optional(),
   }),
 });
 const PAGE_SIZE = 40;
@@ -46,19 +47,26 @@ export const CodexHistoryCursorSchema = z.object({
 });
 export type CodexHistoryCursor = z.infer<typeof CodexHistoryCursorSchema>;
 
+export type CodexHistoryMetadata = z.infer<typeof MetadataSchema>["thread"];
+
+export async function readCodexHistoryMetadata(
+  client: HistoryClient,
+  threadId: string,
+): Promise<CodexHistoryMetadata> {
+  return MetadataSchema.parse(
+    await client.request("thread/read", { threadId, includeTurns: false }),
+  ).thread;
+}
+
 /** Read native pages without retaining the full, unbounded tool-output response. */
 export async function openCodexHistory(
   client: HistoryClient,
   threadId: string,
   throughTurnId?: string,
   resume?: CodexHistoryCursor,
+  metadata?: CodexHistoryMetadata,
 ) {
-  const metadata = MetadataSchema.parse(
-    await client.request("thread/read", {
-      threadId,
-      includeTurns: false,
-    }),
-  );
+  const thread = metadata ?? (await readCodexHistoryMetadata(client, threadId));
   async function requestPage(method: string, params: Record<string, unknown>) {
     try {
       return await client.request(method, params);
@@ -223,11 +231,11 @@ export async function openCodexHistory(
     }
   }
   return {
-    path: metadata.thread.path,
+    path: thread.path,
     title:
       resolveCreateAgentTitles({
-        configTitle: metadata.thread.name,
-        initialPrompt: metadata.thread.preview,
+        configTitle: thread.name,
+        initialPrompt: thread.preview,
       }).provisionalTitle ?? undefined,
     get nextCursor() {
       return nextCursor;
@@ -235,6 +243,6 @@ export async function openCodexHistory(
     get turns() {
       return [...turns.values()];
     },
-    items: metadata.thread.historyMode === "legacy" ? legacyItems() : pagedItems(),
+    items: thread.historyMode === "legacy" ? legacyItems() : pagedItems(),
   };
 }

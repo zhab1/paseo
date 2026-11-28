@@ -81,7 +81,10 @@ test("clicking chat text or background focuses the feed for keyboard paging", as
       .toBeGreaterThan(beforePaging.viewportHeight / 2);
     await waitForTimelineGeometryToSettle(page);
     const readingPrompt = agent.prompts[4];
-    await expect(feed.getByText(readingPrompt, { exact: true })).toBeInViewport();
+    const readingRow = feed.getByText(readingPrompt, { exact: true });
+    // Choose the same reading anchor regardless of how many timestamped rows fit in one page.
+    await readingRow.scrollIntoViewIfNeeded();
+    await expect(readingRow).toBeInViewport();
     const readingPosition = await rememberTimelinePromptPosition(page, readingPrompt);
     await agent.client.sendAgentMessage(agent.agentId, "emit 2 coalesced agent stream updates");
     await agent.client.waitForFinish(agent.agentId, 15_000);

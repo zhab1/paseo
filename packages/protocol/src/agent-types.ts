@@ -411,7 +411,13 @@ export interface AgentTaskItem {
 
 export type AgentTimelineItem =
   | { type: "user_message"; text: string; messageId?: string; clientMessageId?: string }
-  | { type: "assistant_message"; text: string; messageId?: string }
+  | {
+      type: "assistant_message";
+      text: string;
+      messageId?: string;
+      /** Range of presentation text inserted by the daemon, in UTF-16 code units. */
+      displayTimestamp?: { offset: number; length: number };
+    }
   | { type: "reasoning"; text: string }
   | ToolCallTimelineItem
   | { type: "todo"; items: AgentTaskItem[] }

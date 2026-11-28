@@ -179,7 +179,7 @@ afterEach(async () => {
 
 async function connect(input: {
   clientId: string;
-  clientType?: "mobile" | "browser" | "cli";
+  clientType?: "mobile" | "cli";
   selective: boolean;
   timelineReplacementInvalidation?: boolean;
   timelineNotifications?: boolean;
@@ -244,44 +244,6 @@ async function createChatAtHead(connected: ConnectedClient, title: string) {
   if (!page.endCursor) throw new Error("Expected a timeline cursor");
   return { agentId: agent.id, head: { epoch: page.endCursor.epoch, seq: page.endCursor.seq } };
 }
-
-test("keeps mobile timestamps out of the browser when a client ID already has a mobile session", async () => {
-  await startDaemonWithMockAgents();
-  const clientId = "web-client-upgrade";
-  const mobile = await connect({ clientId, clientType: "mobile", selective: false });
-  const { agentId } = await createChatAtHead(mobile, "Upgrade projection");
-  const browser = await connect({ clientId, clientType: "browser", selective: false });
-
-  const [mobileHistory, browserHistory] = await Promise.all([
-    mobile.client.fetchAgentTimeline(agentId, { direction: "tail" }),
-    browser.client.fetchAgentTimeline(agentId, { direction: "tail" }),
-  ]);
-  expect(mobileHistory.entries[0]?.item).toMatchObject({
-    type: "assistant_message",
-    text: expect.stringMatching(/ UTC:\n\nAlready on screen$/),
-  });
-  expect(browserHistory.entries[0]?.item).toMatchObject({
-    type: "assistant_message",
-    text: "Already on screen",
-  });
-
-  const live = { type: "assistant_message", messageId: "reply-live", text: "New reply" } as const;
-  const matchesReply = (message: SessionOutboundMessage) =>
-    message.type === "agent_stream" &&
-    message.payload.agentId === agentId &&
-    message.payload.event.type === "timeline" &&
-    message.payload.event.item.type === "assistant_message" &&
-    message.payload.event.item.messageId === live.messageId;
-  await daemon.daemon.agentManager.appendTimelineItem(agentId, live);
-  const [mobileReply, browserReply] = await Promise.all([
-    mobile.next(matchesReply, "mobile reply"),
-    browser.next(matchesReply, "browser reply"),
-  ]);
-  expect(mobileReply).toMatchObject({
-    payload: { event: { item: { text: expect.stringMatching(/ UTC:\n\nNew reply$/) } } },
-  });
-  expect(browserReply).toMatchObject({ payload: { event: { item: live } } });
-});
 
 test("subscribing with a cursor answers whether each chat is at its head", async () => {
   await startDaemonWithMockAgents();

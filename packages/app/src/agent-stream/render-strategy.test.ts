@@ -140,6 +140,32 @@ describe("neighbor and traversal semantics", () => {
     ).toBe("assistant-1\n\nassistant-2");
   });
 
+  it("copies only the reply authored by the assistant across timestamped blocks", () => {
+    const heading = "\n\n1 Jan 00:00:02 UTC:\n\n";
+    const separator = "\n\n---\n\n";
+    const boundaryHeading = "1 Jan 00:00:03 UTC:\n\n";
+    const literalTimestamp = "1 Jan 00:00:02 UTC:\n\nA literal timestamp in the reply.";
+    const items: StreamItem[] = [
+      userMessage("u1", "request", 1),
+      {
+        ...assistantMessage("a1", `${heading}${literalTimestamp}`, 2),
+        displayTimestamps: [{ offset: 0, length: heading.length }],
+      },
+      {
+        ...assistantMessage("a2", `${separator}${boundaryHeading}**Done**`, 3),
+        displayTimestamps: [{ offset: separator.length, length: boundaryHeading.length }],
+      },
+    ];
+
+    expect(
+      collectAssistantResponseContentForStreamRenderStrategy({
+        strategy: strategyFor("web"),
+        items,
+        startIndex: 2,
+      }),
+    ).toBe(`${literalTimestamp}\n\n${separator}**Done**`);
+  });
+
   it("keeps copied content within the canonical turn without a visible prompt", () => {
     const chronological: StreamItem[] = [
       { ...assistantMessage("a1", "first turn", 1), turnId: "turn-1" },

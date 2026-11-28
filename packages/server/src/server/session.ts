@@ -517,11 +517,15 @@ function formatAssistantTimestamp(timestamp: string): string | null {
   return `${day} ${month} ${hours}:${minutes}:${seconds} UTC:`;
 }
 
-function prependAssistantTimestamp(text: string, timestamp: string): string {
+function prependAssistantTimestamp(text: string, timestamp: string) {
   const boundary = text.startsWith("\n\n---\n\n") ? "\n\n---\n\n" : "";
   // Legacy clients concatenate id-less messages (including system errors) to the preceding reply.
-  // Separate the timestamp on both sides without changing streamed message chunks.
-  return `${boundary || "\n\n"}${timestamp}\n\n${text.slice(boundary.length)}`;
+  // Preserve the projected text for those clients and identify the inserted portion for copying.
+  const inserted = `${boundary ? "" : "\n\n"}${timestamp}\n\n`;
+  return {
+    text: `${boundary}${inserted}${text.slice(boundary.length)}`,
+    displayTimestamp: { offset: boundary.length, length: inserted.length },
+  };
 }
 
 // Stub types for features under development (modules not yet available)
@@ -1726,7 +1730,7 @@ export class Session {
       ...event,
       item: {
         ...event.item,
-        text: prependAssistantTimestamp(event.item.text, timestampText),
+        ...prependAssistantTimestamp(event.item.text, timestampText),
       },
     };
   }
@@ -1741,7 +1745,7 @@ export class Session {
     const timestampText = formatAssistantTimestamp(timestamp);
     if (!timestampText) return item;
     if (item.messageId) seenMessageIds?.add(item.messageId);
-    return { ...item, text: prependAssistantTimestamp(item.text, timestampText) };
+    return { ...item, ...prependAssistantTimestamp(item.text, timestampText) };
   }
 
   supports(capability: ClientCapability): boolean {

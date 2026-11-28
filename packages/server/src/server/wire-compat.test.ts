@@ -364,6 +364,9 @@ describe("wire compatibility", () => {
       throw new Error("Expected assistant messages");
     }
 
+    const heading = "\n\n25 Sep 10:50:46 UTC:\n\n";
+    expect(mobileItem.displayTimestamp).toEqual({ offset: 0, length: heading.length });
+    expect(cliItem.displayTimestamp).toBeUndefined();
     const fences = new MarkdownIt()
       .parse(mobileItem.text, {})
       .filter((token) => token.type === "fence");
@@ -412,6 +415,7 @@ describe("wire compatibility", () => {
       type: "assistant_message",
       text: "\n\n20 Sep 14:11:20 UTC:\n\nDone",
       messageId: "message-1",
+      displayTimestamp: { offset: 0, length: "\n\n20 Sep 14:11:20 UTC:\n\n".length },
     });
     expect(cli.payload.entries[0]?.item).toEqual({
       type: "assistant_message",
@@ -422,11 +426,13 @@ describe("wire compatibility", () => {
       type: "assistant_message",
       text: "\n\n20 Sep 14:11:30 UTC:\n\n20 Sep 14:11:30 UTC:\n\nAlready timestamped",
       messageId: "message-2",
+      displayTimestamp: { offset: 0, length: "\n\n20 Sep 14:11:30 UTC:\n\n".length },
     });
     expect(mobile.payload.entries[2]?.item).toEqual({
       type: "assistant_message",
       text: "\n\n20 Sep 14:11:31 UTC:\n\n",
       messageId: "message-3",
+      displayTimestamp: { offset: 0, length: "\n\n20 Sep 14:11:31 UTC:\n\n".length },
     });
     expect(rows.map((row) => row.item)).toEqual([
       { type: "assistant_message", text: "Do", messageId: "message-1" },

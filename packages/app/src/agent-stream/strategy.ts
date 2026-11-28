@@ -1,6 +1,6 @@
 import type { ComponentType, ReactElement, ReactNode, RefObject } from "react";
 import type { StyleProp, ViewStyle } from "react-native";
-import { getAssistantReply, type StreamItem } from "@/types/stream";
+import { getAssistantCopyText, getAssistantReply, type StreamItem } from "@/types/stream";
 import type { ReadingRowReplacements } from "./reading-anchor";
 import { continuesResponse } from "./turn-membership";
 import type { StreamHistoryBoundary, StreamRenderSegments } from "./model";
@@ -200,7 +200,7 @@ export function createStreamStrategy(config: StreamStrategyConfig): StreamStrate
         const reply = getAssistantReply(currentItem);
         if (reply && !seenReplies.has(reply)) {
           seenReplies.add(reply);
-          messages.push(reply.text);
+          messages.push(getAssistantCopyText(reply));
         }
         laterItem = currentItem;
       }

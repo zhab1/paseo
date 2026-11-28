@@ -588,7 +588,7 @@ function createDefaultDeps(
       const base = {
         suppressSendErrors: true,
         clientId,
-        clientType: isWeb ? "browser" : "mobile",
+        clientType: "mobile",
         appVersion: resolveAppVersion() ?? undefined,
         runtimeGeneration,
         capabilities: appCapabilities,

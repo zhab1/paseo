@@ -3,6 +3,7 @@ import {
   type WorkspaceRuntimeStore,
 } from "./workspace-runtime-store/index.js";
 import { createAgentMessageDeliveryStub } from "./test-utils/session-stubs.js";
+import { createTestAgentMessages } from "./test-utils/agent-messages.js";
 import {
   createMessageReceiptsStub,
   createTestCreationService,
@@ -415,6 +416,11 @@ test.each(["WebSocket/CLI", "voice", "MCP", "dispatch", "direct"])(
   async (transport) => {
     const fixture = await quotaStoppedSessionFixture();
     const { manager, storage, service, agent, job, logger, home } = fixture;
+    const agentMessages = createTestAgentMessages({
+      agentManager: manager,
+      agentStorage: storage,
+      logger,
+    });
     const messages: SessionOutboundMessage[] = [];
     const session = createSessionForTest({
       messages,
@@ -450,6 +456,7 @@ test.each(["WebSocket/CLI", "voice", "MCP", "dispatch", "direct"])(
             agentManager: manager,
             agentStorage: storage,
             providerSnapshotManager: createProviderSnapshotManagerStub().manager,
+            agentMessages: () => agentMessages,
             logger,
           }).executeTool("send_agent_prompt", {
             agentId: agent.id,
@@ -478,7 +485,12 @@ test.each(["WebSocket/CLI", "voice", "MCP", "dispatch", "direct"])(
           return error;
         },
       );
-      await writing;
+      await Promise.race([
+        writing,
+        outcome.then(() => {
+          throw new Error("Prompt settled before durable quota cancellation");
+        }),
+      ]);
       expect(settled).toBe(false);
       expect(acknowledge).not.toHaveBeenCalled();
       expect(submit).not.toHaveBeenCalled();
@@ -508,6 +520,7 @@ test.each(["WebSocket/CLI", "voice", "MCP", "dispatch", "direct"])(
     } finally {
       release();
       write.mockRestore();
+      await agentMessages.close();
       await fixture.cleanup();
     }
   },

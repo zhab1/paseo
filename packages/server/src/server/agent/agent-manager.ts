@@ -1231,6 +1231,15 @@ export class AgentManager {
     this.acceptingAgentRegistrations = false;
   }
 
+  releaseUnclosedAgentsForShutdown(): void {
+    // Provider shutdown finished, but an adapter may have rejected or stalled its close.
+    // Retire its in-memory ownership while keeping the stored snapshot for recovery.
+    for (const agent of this.agents.values()) {
+      this.prepareAgentForClosure(agent, "daemon shutdown");
+      this.detachPluginTools(agent.id);
+    }
+  }
+
   setPaseoToolsEnabled(enabled: boolean): void {
     this.paseoToolsEnabled = enabled;
   }
@@ -2664,6 +2673,8 @@ export class AgentManager {
     this.usageSession(agentId);
     await agent.session.close();
     await this.drainSessionEvents(agentId);
+    // A close that outlived shutdown no longer owns the recoverable snapshot.
+    if (this.agents.get(agentId) !== agent) return null;
     this.cancelRunningProviderSubagents(agentId);
     // close() drops the session's subscribers before the provider could report an empty list.
     this.clearProviderBackgroundWork(agentId);
