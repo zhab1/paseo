@@ -6,6 +6,7 @@ import {
 } from "@getpaseo/client/internal/daemon-client";
 import type { DaemonClientConfig } from "@getpaseo/client/internal/daemon-client";
 import type { HostConnection } from "@/types/host-connection";
+import { isWeb } from "@/constants/platform";
 import { createAppWebSocketFactory } from "@/runtime/websocket-factory";
 import { createHostLogger } from "@/runtime/host-logger";
 import { getOrCreateClientId } from "./client-id";
@@ -157,7 +158,7 @@ export async function buildClientConfig(
   const desktopTransportFactory = deps.createDesktopTransportFactory();
   const base = {
     clientId,
-    clientType: "mobile" as const,
+    clientType: isWeb ? "browser" : "mobile",
     appVersion: deps.resolveAppVersion() ?? undefined,
     suppressSendErrors: true,
     webSocketFactory: createAppWebSocketFactory(),
@@ -170,7 +171,7 @@ export async function buildClientConfig(
     desktopTransportFactory
       ? { transportFactory: desktopTransportFactory }
       : {}),
-  };
+  } satisfies Omit<DaemonClientConfig, "url">;
 
   if (connection.type === "directSocket" || connection.type === "directPipe") {
     return {
