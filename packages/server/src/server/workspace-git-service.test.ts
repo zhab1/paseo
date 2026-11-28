@@ -1,3 +1,6 @@
+import { spawn } from "node:child_process";
+import { once } from "node:events";
+import { setImmediate } from "node:timers/promises";
 import { createWorkspaceRuntimeStore } from "./workspace-runtime-store/index.js";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { existsSync } from "node:fs";
@@ -9,6 +12,7 @@ import path, { join } from "node:path";
 import type pino from "pino";
 import type { ForgeService } from "../services/forge-service.js";
 import type {
+  CheckoutIdentity,
   CheckoutSnapshotFacts,
   CheckoutStatusGit,
   PullRequestStatusResult,
@@ -531,6 +535,63 @@ function createStallingWatchSetup(watchPath: string) {
     },
   };
 }
+
+test("disposal waits for Git to exit from an in-flight checkout read", async () => {
+  const cwd = await mkdtemp(path.join(os.tmpdir(), "paseo-checkout-shutdown-"));
+  // Hold a real Git process in the checkout until the test closes stdin.
+  const git = spawn("git", ["hash-object", "--stdin"], {
+    cwd,
+    stdio: ["pipe", "ignore", "ignore"],
+  });
+  const exited = once(git, "close");
+  const service = new WorkspaceGitServiceImpl({
+    logger: createLogger() as unknown as pino.Logger,
+    paseoHome: cwd,
+    deps: {
+      ...buildDefaultTestServiceDeps(),
+      getCheckoutIdentity: async () => {
+        await exited;
+        return { isGit: false };
+      },
+    },
+  });
+  try {
+    const read = service.getCheckout(cwd);
+    await once(git, "spawn");
+    const disposed = vi.fn();
+    const disposal = service.dispose().then(disposed);
+    await setImmediate();
+    expect(disposed).not.toHaveBeenCalled();
+
+    git.stdin.end("synthetic checkout data");
+    await expect(exited).resolves.toEqual([0, null]);
+    await expect(read).resolves.toMatchObject({ cwd, isGit: false });
+    await disposal;
+  } finally {
+    git.stdin.end();
+    await Promise.allSettled([exited, service.dispose()]);
+    await rm(cwd, { recursive: true, force: true });
+  }
+});
+
+test.each([new Error("checkout failed"), new DOMException("checkout cancelled", "AbortError")])(
+  "disposal completes after a rejected checkout read ($name)",
+  async (failure) => {
+    const checkout = Promise.withResolvers<CheckoutIdentity>();
+    const service = new WorkspaceGitServiceImpl({
+      logger: createLogger() as unknown as pino.Logger,
+      paseoHome: REPO_CWD,
+      deps: { ...buildDefaultTestServiceDeps(), getCheckoutIdentity: () => checkout.promise },
+    });
+    const read = expect(service.getCheckout(REPO_CWD)).rejects.toBe(failure);
+    const disposal = service.dispose();
+    checkout.reject(failure);
+    await Promise.all([read, disposal]);
+    await expect(service.getCheckout(REPO_CWD)).rejects.toMatchObject({
+      name: "WorkspaceGitServiceDisposedError",
+    });
+  },
+);
 
 describe("WorkspaceGitServiceImpl", () => {
   beforeEach(() => {

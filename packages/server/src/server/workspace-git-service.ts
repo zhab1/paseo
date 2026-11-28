@@ -12,6 +12,7 @@ import type { CheckoutContext, UpstreamState } from "../utils/checkout-git.js";
 import {
   type BranchCheckoutResolution,
   type BranchSuggestion,
+  type CheckoutIdentity,
   type CheckoutSnapshotFacts,
   type CheckoutDiffCompare,
   type CheckoutDiffResult,
@@ -737,6 +738,7 @@ export class WorkspaceGitServiceImpl implements WorkspaceGitService {
   private readonly disposeController = new AbortController();
   private disposed = false;
   private disposePromise: Promise<void> | null = null;
+  private readonly pendingCheckoutReads = new Set<Promise<CheckoutIdentity>>();
   private readonly pendingRefreshes = new Set<Promise<WorkspaceGitRuntimeSnapshot>>();
   private readonly pendingForgeWebLookups = new Set<Promise<void>>();
   private readonly snapshotUpdatedListeners = new Set<WorkspaceGitSnapshotUpdatedListener>();
@@ -932,7 +934,7 @@ export class WorkspaceGitServiceImpl implements WorkspaceGitService {
   ): Promise<ProjectCheckoutLitePayload> {
     this.assertNotDisposed();
     const normalizedCwd = resolve(cwd);
-    const identity = await this.deps.getCheckoutIdentity(normalizedCwd, {
+    const checkoutRead = this.deps.getCheckoutIdentity(normalizedCwd, {
       paseoHome: this.paseoHome,
       worktreesRoot: this.worktreesRoot,
       logger: this.logger,
@@ -940,6 +942,10 @@ export class WorkspaceGitServiceImpl implements WorkspaceGitService {
       ...(options?.priority
         ? { runGitCommand: createRunGitCommand("checkout-read", { priority: options.priority }) }
         : {}),
+    });
+    this.pendingCheckoutReads.add(checkoutRead);
+    const identity = await checkoutRead.finally(() => {
+      this.pendingCheckoutReads.delete(checkoutRead);
     });
     const cached = this.getCachedSnapshot(normalizedCwd);
     if (cached && cached.git.isGit !== identity.isGit) {
@@ -1266,10 +1272,13 @@ export class WorkspaceGitServiceImpl implements WorkspaceGitService {
     this.watchSetupTimeouts.clear();
     this.retainedSnapshots.clear();
     this.snapshotUpdatedListeners.clear();
-    // Unsubscribing can remove a target while its Git command still owns the cwd.
-    // Stop admission first, then drain those refreshes and the parent lookups they start.
+    // Direct checkout reads can still own a cwd even without a workspace subscription.
+    // Unsubscribing can also remove a target while its refresh is still running.
     this.disposePromise = (async () => {
-      await Promise.all([this.fileObserver.close(), Promise.allSettled(this.pendingRefreshes)]);
+      await Promise.all([
+        this.fileObserver.close(),
+        Promise.allSettled([...this.pendingCheckoutReads, ...this.pendingRefreshes]),
+      ]);
       await Promise.allSettled(this.pendingForgeWebLookups);
     })();
     return this.disposePromise;
