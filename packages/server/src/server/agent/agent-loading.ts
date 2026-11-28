@@ -122,12 +122,12 @@ export async function ensureAgentLoaded(
       );
       deps.logger.info({ agentId, provider: record.provider }, "Agent resumed from persistence");
     } else {
-      // No provider handle to resume: this starts the agent's first session rather than
-      // bringing one back, so it stamps activity and carries no stored attention. Records
-      // without a handle never got far enough to accumulate either. The manager rereads the
-      // record inside the agent's lane, so a write that lands after this read is not lost.
-      snapshot = await deps.agentManager.createAgentFromRecord(agentId);
-      deps.logger.info({ agentId, provider: record.provider }, "Agent created from stored config");
+      // The manager rereads the record in its lifecycle lane before opening a new session.
+      snapshot = await deps.agentManager.createAgentFromRecord(
+        agentId,
+        deps.purpose ? { purpose: deps.purpose } : undefined,
+      );
+      deps.logger.info({ agentId, provider: record.provider }, "Agent opened from stored config");
     }
 
     await deps.agentManager.hydrateTimelineFromProvider(agentId, {
