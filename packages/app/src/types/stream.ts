@@ -605,12 +605,9 @@ function preserveReplacementHead(
   const isNewerContinuation =
     hasNewerCursor && (hasMatchingProviderMessageId || hasIdlessTextContinuation);
   if (isNewerContinuation) {
-    const text = liveAssistant.text.startsWith(tailAssistant.text)
-      ? liveAssistant.text
-      : `${tailAssistant.text}${liveAssistant.text}`;
     const head = [
       ...unreconciledHead.slice(0, liveAssistantIndex),
-      { ...liveAssistant, text },
+      continueAssistantMessage(tailAssistant, liveAssistant),
       ...unreconciledHead.slice(liveAssistantIndex + 1),
     ];
     return {
@@ -625,7 +622,11 @@ function preserveReplacementHead(
 
   const head = [
     ...unreconciledHead.slice(0, liveAssistantIndex),
-    { ...liveAssistant, text: tailAssistant.text },
+    {
+      ...liveAssistant,
+      text: tailAssistant.text,
+      displayTimestamps: tailAssistant.displayTimestamps,
+    },
     ...unreconciledHead.slice(liveAssistantIndex + 1),
   ];
   return {
@@ -709,6 +710,10 @@ export function replaceWithCanonicalStream(
   };
 }
 
+type AssistantDisplayTimestamp = NonNullable<
+  Extract<AgentTimelineItem, { type: "assistant_message" }>["displayTimestamp"]
+>;
+
 export interface AssistantMessageItem {
   kind: "assistant_message";
   id: string;
@@ -717,6 +722,8 @@ export interface AssistantMessageItem {
   timelineCursor?: TimelinePosition;
   text: string;
   timestamp: Date;
+  /** Ranges in the rendered Markdown added by daemon presentation. */
+  displayTimestamps?: AssistantDisplayTimestamp[];
   /** Set when this message carries its turn's footer. */
   turnMetrics?: AgentMetric[];
   /** Display-only fields, assigned after source-item plugin transforms. */
@@ -798,6 +805,55 @@ export function getAssistantReply(
   if (item?.kind === "assistant_message") return item;
   if (item?.kind === "plugin" && item.source?.kind === "assistant_message") return item.source;
   return null;
+}
+
+export function getAssistantCopyText(item: AssistantMessageItem): string {
+  if (!item.displayTimestamps) return item.text;
+  const parts = [];
+  let from = 0;
+  for (const { offset, length } of item.displayTimestamps) {
+    if (offset < from || offset + length > item.text.length) continue;
+    parts.push(item.text.slice(from, offset));
+    from = offset + length;
+  }
+  parts.push(item.text.slice(from));
+  return parts.join("");
+}
+
+function joinAssistantDisplayTimestamps(
+  prefix: AssistantMessageItem,
+  suffix: AssistantDisplayTimestamp[] | undefined,
+) {
+  if (!suffix) return prefix.displayTimestamps;
+  return [
+    ...(prefix.displayTimestamps ?? []),
+    ...suffix.map((range) => ({ ...range, offset: range.offset + prefix.text.length })),
+  ];
+}
+
+function continueAssistantMessage(
+  previous: AssistantMessageItem,
+  live: AssistantMessageItem,
+): AssistantMessageItem {
+  if (live.text.startsWith(previous.text)) {
+    if (!previous.displayTimestamps) return live;
+    return {
+      ...live,
+      displayTimestamps: [
+        ...previous.displayTimestamps,
+        ...(live.displayTimestamps?.filter(({ offset }) => offset >= previous.text.length) ?? []),
+      ],
+    };
+  }
+  return {
+    ...live,
+    text: `${previous.text}${live.text}`,
+    displayTimestamps: joinAssistantDisplayTimestamps(previous, live.displayTimestamps),
+  };
+}
+
+function itemDisplayTimestamps(item: Extract<AgentTimelineItem, { type: "assistant_message" }>) {
+  return item.displayTimestamp ? [item.displayTimestamp] : undefined;
 }
 
 type NotificationLevel = "info" | "warning" | "error";
@@ -979,15 +1035,16 @@ function findSteeredAssistantIndex(
 
 function appendAssistantMessage(
   state: StreamItem[],
-  text: string,
+  item: Extract<AgentTimelineItem, { type: "assistant_message" }>,
   timestamp: Date,
   source: StreamUpdateSource,
-  messageId?: string,
   reservedItemIds?: ReadonlySet<string>,
   timelineCursor?: TimelinePosition,
   turnId?: string,
 ): StreamItem[] {
-  const { chunk, hasContent } = normalizeChunk(text);
+  const { chunk, hasContent } = normalizeChunk(item.text);
+  const { messageId } = item;
+  const displayTimestamps = itemDisplayTimestamps(item);
   if (!chunk) {
     return state;
   }
@@ -1016,6 +1073,7 @@ function appendAssistantMessage(
     const updated: AssistantMessageItem = {
       ...previous,
       text: `${previous.text}${chunk}`,
+      displayTimestamps: joinAssistantDisplayTimestamps(previous, displayTimestamps),
       timestamp,
       ...(timelineCursor ? { timelineCursor } : {}),
     };
@@ -1028,15 +1086,16 @@ function appendAssistantMessage(
 
   const idSeed = chunk.trim() || chunk;
   const entryId = createAssistantItemId(state, messageId, idSeed, timestamp, reservedItemIds);
-  const item: AssistantMessageItem = {
+  const entry: AssistantMessageItem = {
     kind: "assistant_message",
     id: entryId,
     ...(messageId ? { messageId } : {}),
     ...(timelineCursor ? { timelineCursor } : {}),
+    displayTimestamps,
     text: chunk,
     timestamp,
   };
-  return [...state, item];
+  return [...state, entry];
 }
 
 function appendThought(
@@ -1583,10 +1642,9 @@ function reduceTimelineEvent(
     case "assistant_message":
       return appendAssistantMessage(
         state,
-        item.text,
+        item,
         timestamp,
         source,
-        item.messageId,
         reservedItemIds,
         timelineCursor,
         event.turnId,

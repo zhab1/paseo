@@ -331,11 +331,15 @@ export async function expectPromptAndWholeReply(
 ): Promise<void> {
   const chat = page.getByTestId("agent-chat-scroll").filter({ visible: true }).first();
   await expect(chat.getByText(agent.prompt, { exact: true })).toBeVisible({ timeout: 30_000 });
+  const messages = chat.getByTestId("assistant-message");
+  const timestamp = /^\d{1,2} [A-Z][a-z]{2} \d{2}:\d{2}:\d{2} UTC:$/;
+  await expect(messages).toHaveCount(1, { timeout: 30_000 });
+  const label = messages.locator(".enrm-text > p").first();
+  await expect(label).toHaveText(timestamp);
+  const heading = (await label.innerText()).trim();
   await expect
-    .poll(
-      async () =>
-        (await chat.getByTestId("assistant-message").allInnerTexts()).map((text) => text.trim()),
-      { timeout: 30_000 },
-    )
-    .toEqual([reply]);
+    .poll(async () => (await messages.allInnerTexts()).map((text) => text.trim()), {
+      timeout: 30_000,
+    })
+    .toEqual([`${heading}\n\n${reply}`]);
 }

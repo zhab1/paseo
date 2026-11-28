@@ -513,6 +513,21 @@ describe("ReplicaCache", () => {
     expect(restoredTimeline).toEqual(timeline());
   });
 
+  it("restores assistant timestamp ranges with the original displayed text", async () => {
+    const storage = new MemoryStorage();
+    const writer = createCache(storage);
+    const heading = "\n\n20 Sep 14:11:20 UTC:\n\n";
+    const input = timeline(heading + "Cached answer.");
+    const item = input.items[0];
+    if (item?.kind !== "assistant_message") throw new Error("Expected a cached reply");
+    item.displayTimestamps = [{ offset: 0, length: heading.length }];
+    writer.commitTimeline(SERVER_ID, "agent-1", input);
+    await writer.flush();
+
+    const reader = createCache(storage);
+    expect(await reader.readTimeline(SERVER_ID, "agent-1")).toEqual(input);
+  });
+
   it("preserves pending timeline updates across directory baseline replacement", async () => {
     const storage = new MemoryStorage();
     const writer = createCache(storage);

@@ -5,6 +5,7 @@ import { describe, expect, it } from "vitest";
 import {
   applyStreamEvent,
   createUserMessage,
+  getAssistantCopyText,
   handoffCreatedAgentUserMessageToStream,
   hydrateStreamState,
   mergeToolCallDetail,
@@ -66,6 +67,45 @@ it("updates a resolved Claude plan at its proposal position across a follow-up",
   expect(resolved[0]).toMatchObject({
     payload: { data: { name: "plan_approval", metadata: { approved: false } } },
   });
+});
+
+it("tracks each inserted timestamp when live chunks share one rendered reply", () => {
+  const stamp = "\n\n20 Sep 14:11:20 UTC:\n\n";
+  const text = "20 Sep 14:11:20 UTC:\n\nLiteral provider text.";
+  const separator = "\n\n---\n\n";
+  const secondStamp = "20 Sep 14:11:21 UTC:\n\n";
+  const prefix = reduceStreamUpdate(
+    [],
+    {
+      type: "timeline",
+      provider: "mock",
+      item: {
+        type: "assistant_message",
+        text: stamp + text,
+        displayTimestamp: { offset: 0, length: stamp.length },
+      },
+    },
+    new Date(1),
+  );
+  const accumulated = reduceStreamUpdate(
+    prefix,
+    {
+      type: "timeline",
+      provider: "mock",
+      item: {
+        type: "assistant_message",
+        text: separator + secondStamp + "Second block.",
+        displayTimestamp: { offset: separator.length, length: secondStamp.length },
+      },
+    },
+    new Date(2),
+  );
+
+  expect(accumulated).toHaveLength(1);
+  const reply = accumulated[0];
+  invariant(reply.kind === "assistant_message");
+  expect(reply.text).toBe(stamp + text + separator + secondStamp + "Second block.");
+  expect(getAssistantCopyText(reply)).toBe(text + separator + "Second block.");
 });
 
 describe("plugin timeline rows", () => {

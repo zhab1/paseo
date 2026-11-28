@@ -129,6 +129,11 @@ const StoredTimelineItemSchema = z.discriminatedUnion("kind", [
   z.strictObject({
     ...TimelineItemBaseShape,
     kind: z.literal("assistant_message"),
+    displayTimestamps: z
+      .array(
+        z.object({ offset: z.number().int().nonnegative(), length: z.number().int().positive() }),
+      )
+      .optional(),
     messageId: z.string().optional(),
     turnMetrics: z.array(AgentMetricSchema).optional(),
     text: z.string(),
@@ -486,6 +491,7 @@ function serializeTimelineItem(item: StreamItem): StoredTimelineItem | null {
         kind: item.kind,
         ...(item.messageId ? { messageId: item.messageId } : {}),
         ...(item.turnMetrics ? { turnMetrics: item.turnMetrics } : {}),
+        displayTimestamps: item.displayTimestamps,
         text: item.text,
       };
     case "thought":
@@ -581,6 +587,7 @@ function deserializeBuiltinTimelineItem(
         kind: item.kind,
         ...(item.messageId ? { messageId: item.messageId } : {}),
         ...(item.turnMetrics ? { turnMetrics: item.turnMetrics } : {}),
+        displayTimestamps: item.displayTimestamps,
         text: item.text,
       };
     case "thought":

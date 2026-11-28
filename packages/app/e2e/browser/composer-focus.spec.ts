@@ -80,7 +80,28 @@ test("clicking chat text or background focuses the feed for keyboard paging", as
       .poll(async () => (await readScrollMetrics(page)).distanceFromBottom)
       .toBeGreaterThan(beforePaging.viewportHeight / 2);
     await waitForTimelineGeometryToSettle(page);
-    const readingPrompt = agent.prompts[4];
+    const viewport = await feed.boundingBox();
+    if (!viewport) {
+      throw new Error("Expected the timeline viewport after pressing PageUp");
+    }
+    const seededRows = feed.getByTestId("user-message");
+    const readingPrompt = await seededRows.evaluateAll(
+      (rows, { prompts, top, bottom }) => {
+        const visibleRow = rows.find((row) => {
+          const box = row.getBoundingClientRect();
+          return box.height > 0 && box.top >= top && box.bottom <= bottom;
+        });
+        return prompts.find((prompt) => visibleRow?.textContent?.includes(prompt));
+      },
+      {
+        prompts: agent.prompts,
+        top: viewport.y,
+        bottom: viewport.y + viewport.height,
+      },
+    );
+    if (!readingPrompt) {
+      throw new Error("Expected a seeded prompt in the viewport after pressing PageUp");
+    }
     await expect(feed.getByText(readingPrompt, { exact: true })).toBeInViewport();
     const readingPosition = await rememberTimelinePromptPosition(page, readingPrompt);
     await agent.client.sendAgentMessage(agent.agentId, "emit 2 coalesced agent stream updates");
