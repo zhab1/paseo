@@ -586,6 +586,16 @@ test("archiving a second same-slug execution leaves the first worktree intact", 
 });
 
 test("Hub resolves persisted execution ownership after daemon restart", async () => {
+  const startedAt = performance.now();
+  const phase = (label: string) => {
+    if (process.platform === "win32") {
+      console.info(
+        "Hub execution restart %s: %d ms",
+        label,
+        Math.round(performance.now() - startedAt),
+      );
+    }
+  };
   const hub = await launchRelationship();
   hub.beginOwnedCreate("restart-create", "execution-restart", {
     worktree: { mode: "branch-off", newBranch: "hub-restart-worktree", base: "main" },
@@ -596,16 +606,28 @@ test("Hub resolves persisted execution ownership after daemon restart", async ()
   const worktreeCwd = hub.latestCreatedCwd()!;
   await hub.ownedRunningUpdate(created.payload.agentId!);
 
-  await hub.restartDaemon();
+  phase("running turn observed");
+  await hub.shutdownDaemon();
+  phase("daemon stopped");
+  await hub.startStoppedDaemon();
+  phase(
+    `daemon restarted (crash recovery: ${hub.crashRecoveryTrace().join(", ") || "no candidate observed"})`,
+  );
   await hub.socketDialed();
   hub.connectLatestSocket();
+  expect(hub.serverInfoPermissions()).toEqual([["hub.execute"], ["hub.execute"]]);
+  phase("socket admitted");
+  expect(await hub.durableOwnedAgentIds()).toContain(created.payload.agentId);
+  phase("persisted ownership restored");
   const response = await hub.archiveExecution("execution-restart", "archive-after-restart");
+  phase("archive acknowledged");
 
   expect(response).toMatchObject({ success: true, error: null });
   expect(await hub.ownedAgentArchivedAt(created.payload.agentId!)).toEqual(expect.any(String));
   expect(workspaceId).toEqual(expect.any(String));
   expect(await hub.archivedWorkspaceAt(workspaceId!)).toEqual(expect.any(String));
   expect(await hub.worktreeState(worktreeCwd)).toEqual({ exists: false, listed: false });
+  phase("archive and worktree verified");
 }, 60_000);
 
 test("Hub treats missing and foreign executions as already controlled without exposing ownership", async () => {
