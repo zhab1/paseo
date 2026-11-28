@@ -1,10 +1,15 @@
 import {
   openCodexHistory,
+  readCodexHistoryMetadata,
+  type CodexHistoryMetadata,
   CodexHistoryCursorSchema,
   type CodexHistoryCursor,
 } from "./codex/history-reader.js";
 import { readCodexDescendantIds } from "./codex/thread-graph.js";
-import { CodexThreadHistoryTooLargeError } from "./codex/thread-history.js";
+import {
+  type CodexHistoryStatus,
+  CodexThreadHistoryTooLargeError,
+} from "./codex/thread-history.js";
 import {
   AGENT_TIMELINE_ITEM_LIMIT,
   limitAgentTimelineItemContent,
@@ -15,6 +20,7 @@ import { assertChangesAreLive, validateProviderOptions } from "../provider-optio
 import { CodexBackgroundInventory } from "./codex/background-inventory.js";
 import { curateAgentActivity } from "../activity-curator.js";
 import {
+  AgentTurnStartCanceledError,
   getAgentStreamEventTurnId,
   type AgentPermissionAction,
   type AgentCapabilityFlags,
@@ -36,6 +42,7 @@ import {
   type AgentRunOptions,
   type AgentRunResult,
   type AgentRuntimeInfo,
+  type AgentClientInstallation,
   type AgentSession,
   type AgentSessionConfig,
   type SteerActiveTurnOptions,
@@ -67,7 +74,7 @@ import path from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
 import { renderPromptAttachmentAsText } from "../prompt-attachments.js";
-import { composeAgentSystemPrompt } from "../system-prompt.js";
+import { composeAgentSystemPrompt, composeSystemPromptParts } from "../system-prompt.js";
 import { CodexInstructionSnapshot } from "./codex/instruction-snapshot.js";
 import { CodexAsyncQuestions, codexAsyncQuestionToTimeline } from "./codex/async-questions.js";
 import {
@@ -75,12 +82,14 @@ import {
   mapCodexToolCallEnvelope,
   mapCodexToolCallFromThreadItem,
   normalizeCommandExecutionCommand,
+  normalizeCollabAgentChildStatus,
   splitCodexMcpToolResultImages,
 } from "./codex/tool-call-mapper.js";
 import { normalizeCodexFilePath } from "./codex/tool-call-detail-parser.js";
 import {
   checkProviderLaunchAvailable,
   createProviderEnv,
+  createProviderEnvSpec,
   resolveProviderLaunch,
   type ProviderRuntimeSettings,
   type ResolvedProviderLaunch,
@@ -94,11 +103,13 @@ import { spawnProcess, type SpawnProcessOptions } from "../../../utils/spawn.js"
 import { extractCodexTerminalSessionId, nonEmptyString } from "./tool-call-mapper-utils.js";
 import {
   buildCodexControls,
+  codexSpeedTiers,
   CodexServiceTierSchema,
   readCodexServiceTier,
   type CodexServiceTier,
 } from "./codex-feature-definitions.js";
 import {
+  CODEX_MCP_STARTUP_STATUS_METHOD,
   CodexAppServerClient,
   CodexAppServerRpcError,
   parseCodexThreadForkResponse,
@@ -122,8 +133,18 @@ import {
   formatProviderDiagnosticError,
   buildBinaryDiagnosticRows,
   buildCommandResolutionDiagnosticRows,
+  readCommandVersionOutput,
   resolveBinaryVersion,
 } from "./diagnostic-utils.js";
+import {
+  compareWithLatestRelease,
+  fetchHomebrewCaskVersion,
+  fetchReleaseField,
+  homebrewCaskOf,
+  resolveExecutablePath,
+  type LatestReleaseLookup,
+} from "./release-check.js";
+import { runUpdateCommand, updatedForNewAgents } from "./update-command.js";
 import { appendOrReplaceGrowingAssistantMessage, runProviderTurn } from "./provider-runner.js";
 import {
   MODE_APPLIES_NEXT_TURN_NOTICE,
@@ -207,6 +228,9 @@ const CODEX_TOOL_THREAD_ITEM_TYPES = new Set([
 const CODEX_CONTEXT_COMPACTION_TYPE = "contextCompaction";
 const CODEX_PLAN_IMPLEMENTATION_PROMPT_PREFIX =
   "The user approved the plan. Implement it now. Do not restate or revise the plan unless blocked.";
+
+// Codex 0.156.0 first forwards Flex without a matching entry in the model catalog.
+const CODEX_UNADVERTISED_FLEX_MIN_VERSION: readonly [number, number, number] = [0, 156, 0];
 
 // Codex's experimental `goals` feature ships in 0.128.0+. Older binaries reject
 // `--enable goals` at launch, so we gate by version and silently skip the flag
@@ -327,6 +351,8 @@ interface CodexAppServerProcessPort {
 interface CodexAppServerAgentDeps {
   appServerProcess?: CodexAppServerProcessPort;
   environment?: Record<string, string>;
+  /** Where update checks learn the newest release; defaults to Codex's own release sources. */
+  lookupLatestRelease?: LatestReleaseLookup;
   workspaceGitService?: Pick<WorkspaceGitService, "resolveRepoRoot">;
   customProvider?: {
     id: string;
@@ -558,7 +584,8 @@ interface CodexThreadHistory {
 
 interface PersistedSubAgentRoute {
   childThreadId: string;
-  toolCall: ToolCallTimelineItem;
+  entry: PersistedTimelineEntry;
+  legacyCollaboration: boolean;
 }
 
 interface CodexThreadHistoryProjection {
@@ -1997,6 +2024,94 @@ function readCodexSubAgentActivity(item: unknown): CodexSubAgentActivity | null 
   };
 }
 
+interface CodexCollabAgentUpdate {
+  threadId: string;
+  status: ToolCallTimelineItem["status"];
+  preservesTerminal: boolean;
+}
+
+type CodexCollabAgentControl =
+  | { kind: "submission"; childThreadIds: string[] }
+  | { kind: "outcome"; childThreadIds: string[]; updates: CodexCollabAgentUpdate[] };
+
+interface HistoricalCodexSubAgent {
+  timelineIndex: number;
+  pendingFollowUp: boolean;
+  legacyCollaboration: boolean;
+}
+
+function readCodexCollabAgentControl(item: unknown): CodexCollabAgentControl | null {
+  const record = toObjectRecord(item);
+  if (
+    !record ||
+    normalizeCodexThreadItemType(typeof record.type === "string" ? record.type : undefined) !==
+      "collabAgentToolCall" ||
+    record.tool === "spawnAgent"
+  ) {
+    return null;
+  }
+  const tool = typeof record.tool === "string" ? record.tool : undefined;
+  const receivers = Array.isArray(record.receiverThreadIds)
+    ? record.receiverThreadIds.filter((id): id is string => typeof id === "string")
+    : [];
+  if (tool === "sendInput") {
+    return record.status === "completed" && record.error == null
+      ? { kind: "submission", childThreadIds: receivers }
+      : null;
+  }
+  if (tool !== "wait" && tool !== "closeAgent") return null;
+  const outcomeStates = toObjectRecord(record.agentsStates);
+  const updates = Object.entries(outcomeStates ?? {}).flatMap(
+    ([threadId, value]): CodexCollabAgentUpdate[] => {
+      const state = toObjectRecord(value);
+      if (typeof state?.status !== "string") return [];
+      // Unlike a spawn snapshot, a control result can report the child's final error.
+      const status = normalizeCollabAgentChildStatus(state.status, tool);
+      return [
+        {
+          threadId,
+          status,
+          preservesTerminal: state.status === "shutdown" || record.tool === "closeAgent",
+        },
+      ];
+    },
+  );
+  return {
+    kind: "outcome",
+    childThreadIds: [...new Set([...receivers, ...updates.map((update) => update.threadId)])],
+    updates,
+  };
+}
+
+function resolveCodexCollabAgentUpdate(
+  previous: ToolCallTimelineItem["status"],
+  update: CodexCollabAgentUpdate,
+): ToolCallTimelineItem["status"] {
+  if (
+    isTerminalSubAgentStatus(previous) &&
+    (update.preservesTerminal || update.status === "running")
+  ) {
+    return previous;
+  }
+  return update.status;
+}
+
+function restoreCollabAgentCallFromChildHistory(
+  state: CodexSubAgentCallState,
+  recorded: ToolCallTimelineItem,
+  status: CodexHistoryStatus | null,
+): void {
+  // A live event received during the read is newer than the history snapshot.
+  if (state.toolCall !== recorded || status === null) return;
+  // A stored child turn can predate a terminal parent outcome, such as a close.
+  // A currently active child is direct evidence that it is working again.
+  if (status !== "running" && isTerminalSubAgentStatus(recorded.status)) return;
+  state.toolCall =
+    status === "failed"
+      ? { ...recorded, status, error: { message: "Sub-agent failed" } }
+      : { ...recorded, status, error: null };
+}
+
 function shouldIgnoreMirroredLifecycleItem(source: "item" | "codex_event", item: unknown): boolean {
   return source === "codex_event" && !readCodexSubAgentActivity(item);
 }
@@ -2037,7 +2152,7 @@ function updateHistoricalSubAgentActivity(
   };
 }
 
-function readCodexHistoricalSubAgentThreadIds(item: unknown): string[] {
+function readCodexSpawnedSubAgentThreadIds(item: unknown): string[] {
   const activity = readCodexSubAgentActivity(item);
   if (activity) {
     return activity.kind === "started" ? [activity.agentThreadId] : [];
@@ -2268,6 +2383,7 @@ async function readCodexHistoryGroups(
             startedAt: null,
             completedAt: null,
             activity: null,
+            collabControl: null,
             childThreadIds: [],
           });
         }
@@ -2286,7 +2402,8 @@ async function readCodexHistoryGroups(
           "completedAtMs" in entry ? entry.completedAtMs : null,
         ),
         activity,
-        childThreadIds: readCodexHistoricalSubAgentThreadIds(entry.item),
+        collabControl: readCodexCollabAgentControl(entry.item),
+        childThreadIds: readCodexSpawnedSubAgentThreadIds(entry.item),
       });
     }
   } catch (error) {
@@ -2298,10 +2415,96 @@ async function readCodexHistoryGroups(
       startedAt: null,
       completedAt: null,
       activity: null,
+      collabControl: null,
       childThreadIds: [],
     });
   }
   return { groups, errorTurnIds: [...errorTurnIds] };
+}
+
+function updateHistoricalCollabAgentCalls(
+  timeline: PersistedTimelineEntry[],
+  subAgentsByThreadId: Map<string, HistoricalCodexSubAgent>,
+  control: CodexCollabAgentControl | null,
+): boolean {
+  if (!control) return false;
+  if (control.kind === "submission") {
+    for (const threadId of control.childThreadIds) {
+      const child = subAgentsByThreadId.get(threadId);
+      if (child) child.pendingFollowUp = true;
+    }
+    return false;
+  }
+  for (const update of control.updates) {
+    const child = subAgentsByThreadId.get(update.threadId);
+    const existing = child === undefined ? undefined : timeline[child.timelineIndex];
+    if (!child || existing?.item.type !== "tool_call") continue;
+    const status = child.pendingFollowUp
+      ? update.status
+      : resolveCodexCollabAgentUpdate(existing.item.status, update);
+    child.pendingFollowUp = false;
+    const toolCall: ToolCallTimelineItem =
+      status === "failed"
+        ? { ...existing.item, status, error: { message: "Sub-agent failed" } }
+        : { ...existing.item, status, error: null };
+    timeline[child.timelineIndex] = { ...existing, item: toolCall };
+  }
+  return (
+    control.childThreadIds.length > 0 &&
+    control.childThreadIds.every((id) => subAgentsByThreadId.has(id))
+  );
+}
+
+function appendCodexHistoryGroup(
+  timeline: PersistedTimelineEntry[],
+  subAgentsByThreadId: Map<string, HistoricalCodexSubAgent>,
+  group: Awaited<ReturnType<typeof readCodexHistoryGroups>>["groups"][number],
+): void {
+  const { turn, activity: historicalSubAgentActivity } = group;
+  if (historicalSubAgentActivity) {
+    const existingIndex = subAgentsByThreadId.get(
+      historicalSubAgentActivity.agentThreadId,
+    )?.timelineIndex;
+    if (existingIndex !== undefined) {
+      const activityTimelineItem = group.items[0];
+      updateHistoricalSubAgentActivity(
+        timeline,
+        existingIndex,
+        historicalSubAgentActivity.kind,
+        activityTimelineItem?.type === "tool_call" &&
+          activityTimelineItem.detail.type === "sub_agent"
+          ? activityTimelineItem.detail.subAgentType
+          : undefined,
+      );
+      return;
+    }
+  }
+  for (const timelineItem of group.items) {
+    const itemTime =
+      timelineItem.type === "user_message"
+        ? (group.startedAt ?? group.completedAt)
+        : (group.completedAt ?? group.startedAt);
+    const timestamp =
+      group.timestamp ?? itemTime ?? readCodexTurnHistoryTimestamp(turn, timelineItem);
+    const settledTimelineItem =
+      historicalSubAgentActivity && timelineItem.type === "tool_call"
+        ? settleHistoricalSubAgentActivity(timelineItem, historicalSubAgentActivity.kind)
+        : timelineItem;
+    timeline.push({
+      item: limitAgentTimelineItemContent(settledTimelineItem),
+      timestamp: timestamp ?? undefined,
+      ...(timelineItem.type === "user_message" && typeof turn.id === "string"
+        ? { providerTurnId: turn.id }
+        : {}),
+    });
+    for (const childThreadId of group.childThreadIds) {
+      subAgentsByThreadId.set(childThreadId, {
+        timelineIndex: timeline.length - 1,
+        pendingFollowUp: false,
+        legacyCollaboration: historicalSubAgentActivity === null,
+      });
+    }
+  }
 }
 
 async function loadCodexThreadHistoryTimeline(params: {
@@ -2310,64 +2513,29 @@ async function loadCodexThreadHistoryTimeline(params: {
   cwd: string | null;
   throughTurnId?: string;
   cursor?: CodexHistoryCursor;
+  metadata?: CodexHistoryMetadata;
 }): Promise<CodexThreadHistoryProjection> {
   const history = await openCodexHistory(
     params.client,
     params.threadId,
     params.throughTurnId,
     params.cursor,
+    params.metadata,
   );
   const { groups, errorTurnIds } = await readCodexHistoryGroups(history, params.cwd, params.cursor);
   const timeline: PersistedTimelineEntry[] = [];
-  const subAgentTimelineIndexByThreadId = new Map<string, number>();
+  const subAgentsByThreadId = new Map<string, HistoricalCodexSubAgent>();
   for (const group of groups.toReversed()) {
-    const { turn, activity: historicalSubAgentActivity } = group;
-    if (historicalSubAgentActivity) {
-      const existingIndex = subAgentTimelineIndexByThreadId.get(
-        historicalSubAgentActivity.agentThreadId,
-      );
-      if (existingIndex !== undefined) {
-        const activityTimelineItem = group.items[0];
-        updateHistoricalSubAgentActivity(
-          timeline,
-          existingIndex,
-          historicalSubAgentActivity.kind,
-          activityTimelineItem?.type === "tool_call" &&
-            activityTimelineItem.detail.type === "sub_agent"
-            ? activityTimelineItem.detail.subAgentType
-            : undefined,
-        );
-        continue;
-      }
+    if (updateHistoricalCollabAgentCalls(timeline, subAgentsByThreadId, group.collabControl)) {
+      continue;
     }
-    for (const timelineItem of group.items) {
-      const itemTime =
-        timelineItem.type === "user_message"
-          ? (group.startedAt ?? group.completedAt)
-          : (group.completedAt ?? group.startedAt);
-      const timestamp =
-        group.timestamp ?? itemTime ?? readCodexTurnHistoryTimestamp(turn, timelineItem);
-      const settledTimelineItem =
-        historicalSubAgentActivity && timelineItem.type === "tool_call"
-          ? settleHistoricalSubAgentActivity(timelineItem, historicalSubAgentActivity.kind)
-          : timelineItem;
-      timeline.push({
-        item: limitAgentTimelineItemContent(settledTimelineItem),
-        timestamp: timestamp ?? undefined,
-        ...(timelineItem.type === "user_message" && typeof turn.id === "string"
-          ? { providerTurnId: turn.id }
-          : {}),
-      });
-      for (const childThreadId of group.childThreadIds) {
-        subAgentTimelineIndexByThreadId.set(childThreadId, timeline.length - 1);
-      }
-    }
+    appendCodexHistoryGroup(timeline, subAgentsByThreadId, group);
   }
-  const subAgentRoutes = Array.from(subAgentTimelineIndexByThreadId.entries()).flatMap(
-    ([childThreadId, timelineIndex]): PersistedSubAgentRoute[] => {
-      const item = timeline[timelineIndex]?.item;
-      return item?.type === "tool_call" && item.detail.type === "sub_agent"
-        ? [{ childThreadId, toolCall: item }]
+  const subAgentRoutes = Array.from(subAgentsByThreadId.entries()).flatMap(
+    ([childThreadId, child]): PersistedSubAgentRoute[] => {
+      const entry = timeline[child.timelineIndex];
+      return entry?.item.type === "tool_call" && entry.item.detail.type === "sub_agent"
+        ? [{ childThreadId, entry, legacyCollaboration: child.legacyCollaboration }]
         : [];
     },
   );
@@ -2433,7 +2601,8 @@ async function codexDescendantRoutes(
     const siblings = routes.get(parentId) ?? [];
     siblings.push({
       childThreadId: id,
-      toolCall: settleHistoricalSubAgentActivity(toolCall, "started"),
+      entry: { item: settleHistoricalSubAgentActivity(toolCall, "started") },
+      legacyCollaboration: false,
     });
     routes.set(parentId, siblings);
   }
@@ -3039,6 +3208,32 @@ function isCodexDeltaNotification(
     parsed.kind === "exec_command_output_delta" ||
     parsed.kind === "file_change_output_delta"
   );
+}
+
+const CodexMcpStartupStatusSchema = z.object({
+  name: z.string(),
+  threadId: z.string().nullish(),
+  status: z.enum(["starting", "ready", "failed", "cancelled"]),
+  error: z.string().nullish(),
+  failureReason: z.string().nullish(),
+});
+
+function summarizeCodexMcpStartupError(
+  error: string | null | undefined,
+  failureReason: string | null | undefined,
+): string {
+  if (failureReason === "reauthenticationRequired") {
+    return "Reauthentication required";
+  }
+  // Codex includes the remote response body in this error. Keep only the HTTP status.
+  const httpStatus = error?.match(/\bunexpected server response: HTTP ([45]\d{2}):/)?.[1];
+  if (httpStatus) {
+    return `HTTP ${httpStatus}`;
+  }
+  if (error?.includes("handshaking with MCP server failed")) {
+    return "MCP handshake failed";
+  }
+  return "Startup error details omitted";
 }
 
 const CodexNotificationSchema = z.union([
@@ -3874,6 +4069,7 @@ export class CodexAppServerAgentSession implements AgentSession {
   private resolvedWorkspaceWrite: NonNullable<
     CodexProviderOptions["sandbox_workspace_write"]
   > | null = null;
+  private configuredDeveloperInstructions: string | undefined;
   private resolvedSandboxPolicy: Record<string, unknown> | null = null;
   private currentThreadId: string | null = null;
   // Codex writes a new thread's rollout at its first turn. Until then the thread exists only
@@ -3916,6 +4112,7 @@ export class CodexAppServerAgentSession implements AgentSession {
   private cachedRuntimeInfo: AgentRuntimeInfo | null = null;
   /** The tier the options ask for; `serviceTier` is what the current model can honor. */
   private requestedServiceTier: string | null = null;
+  private supportsUnadvertisedFlex = false;
   // Collects provider subagent events emitted while a thread history read rebuilds routes.
   private historySubagentEvents: AgentStreamEvent[] | null = null;
   // A resumed thread's earlier turns and sub-agents are known only after reading its history.
@@ -4103,7 +4300,7 @@ export class CodexAppServerAgentSession implements AgentSession {
 
   get controls(): AgentOptionControl[] {
     return buildCodexControls({
-      serviceTiers: this.currentServiceTiers(),
+      serviceTiers: this.offeredServiceTiers(),
       planModeAvailable: this.hasPlanCollaborationMode(),
     });
   }
@@ -4175,8 +4372,12 @@ export class CodexAppServerAgentSession implements AgentSession {
       const userAgent = toObjectRecord(initialized)?.userAgent;
       this.threadRollbackAvailable = codexServerHasThreadRollback(userAgent);
       this.nativeUserAgent = userAgent;
-      this.supportsInstructionSnapshots =
-        typeof userAgent === "string" && codexVersionAtLeast(userAgent, [0, 121, 0]);
+      const versionOutput = typeof userAgent === "string" ? userAgent : "";
+      this.supportsUnadvertisedFlex = codexVersionAtLeast(
+        versionOutput,
+        CODEX_UNADVERTISED_FLEX_MIN_VERSION,
+      );
+      this.supportsInstructionSnapshots = codexVersionAtLeast(versionOutput, [0, 121, 0]);
       if (
         !this.currentThreadId &&
         this.config.pluginAppendSystemPrompt?.length &&
@@ -4188,7 +4389,7 @@ export class CodexAppServerAgentSession implements AgentSession {
       this.speedModels =
         CodexModelListResponseSchema.parse(await client.request("model/list", {})).data ?? [];
       this.normalizeSpeed();
-      await this.loadResolvedWorkspaceWrite();
+      await this.loadResolvedConfig();
       await this.loadCollaborationModes();
       await this.loadSkills();
 
@@ -4280,7 +4481,7 @@ export class CodexAppServerAgentSession implements AgentSession {
     return codexGoalIsInactive(this.client!, threadId, remaining());
   }
 
-  private async loadResolvedWorkspaceWrite(): Promise<void> {
+  private async loadResolvedConfig(): Promise<void> {
     if (!this.client) return;
     try {
       const response = toObjectRecord(
@@ -4288,9 +4489,23 @@ export class CodexAppServerAgentSession implements AgentSession {
       );
       const config = toObjectRecord(response?.config);
       this.resolvedWorkspaceWrite = readSandboxWorkspaceWrite(config?.sandbox_workspace_write);
+      this.configuredDeveloperInstructions =
+        typeof config?.developer_instructions === "string"
+          ? config.developer_instructions
+          : undefined;
     } catch (error) {
-      this.logger.debug({ error }, "Failed to read resolved Codex workspace-write config");
+      this.logger.debug({ error }, "Failed to read resolved Codex config");
     }
+  }
+
+  /**
+   * Codex uses a thread's developerInstructions in place of the developer_instructions in its
+   * config, so Paseo's instructions carry the configured ones ahead of them.
+   */
+  private threadDeveloperInstructions(): string | undefined {
+    const paseoInstructions = composeAgentSystemPrompt(this.config);
+    if (!paseoInstructions) return undefined;
+    return composeSystemPromptParts(this.configuredDeveloperInstructions, paseoInstructions);
   }
 
   private rememberResolvedSandboxPolicy(response: unknown): void {
@@ -4463,13 +4678,18 @@ export class CodexAppServerAgentSession implements AgentSession {
     this.resolvedCollaborationMode = this.resolveCollaborationMode();
   }
 
-  private currentServiceTiers(): CodexServiceTier[] {
+  /**
+   * The speeds this session offers: Flex, which Codex accepts whatever the model advertises, plus
+   * the tiers the catalog advertises for the selected model. The Speed control and the checks
+   * below all read this, so what the control offers is what the session will run.
+   */
+  private offeredServiceTiers(): CodexServiceTier[] {
     const selectedModel = this.config.model
       ? this.speedModels.find(
           (model) => model.id === this.config.model || model.model === this.config.model,
         )
       : (this.speedModels.find((model) => model.isDefault) ?? this.speedModels[0]);
-    return selectedModel?.serviceTiers ?? [];
+    return codexSpeedTiers(selectedModel?.serviceTiers ?? [], this.supportsUnadvertisedFlex);
   }
 
   /**
@@ -4492,9 +4712,10 @@ export class CodexAppServerAgentSession implements AgentSession {
   }
 
   private resolveServiceTier(requested: string | null): string | null {
-    // Until the model list arrives there is nothing to check the request against.
-    if (this.speedModels.length === 0 || requested === "default") return requested;
-    const tiers = this.currentServiceTiers();
+    if (requested === "default") return requested;
+    // Flex needs catalog support or a Codex version that can send it without a catalog entry.
+    if (this.speedModels.length === 0 && requested !== "flex") return requested;
+    const tiers = this.offeredServiceTiers();
     // `fast` names whichever tier the model calls Fast.
     if (requested === "fast" && !tiers.some((tier) => tier.id === "fast")) {
       return tiers.find((tier) => tier.name.toLowerCase() === "fast")?.id ?? null;
@@ -4698,99 +4919,131 @@ export class CodexAppServerAgentSession implements AgentSession {
     }
     const queue = [...roots.values()].map((route) => ({ route, parentCallId, parentSubagentId }));
     const visitedThreadIds = new Set(this.currentThreadId ? [this.currentThreadId] : []);
+    const replayed: {
+      route: PersistedSubAgentRoute;
+      state: CodexSubAgentCallState;
+      timeline: readonly PersistedTimelineEntry[];
+    }[] = [];
     while (queue.length > 0 && visitedThreadIds.size < 100) {
-      const next = queue.shift();
-      if (!next || visitedThreadIds.has(next.route.childThreadId)) {
+      const next = queue.shift()!;
+      if (visitedThreadIds.has(next.route.childThreadId)) {
         continue;
       }
-      visitedThreadIds.add(next.route.childThreadId);
-      const childThreadId = next.route.childThreadId;
-      const childTurn = await readCodexLatestTurn(client, childThreadId).catch((error) => {
-        this.logger.trace(
-          { err: error, childThreadId },
-          "Failed to read persisted Codex child status",
-        );
-        return null;
+      const { childThreadId, entry, legacyCollaboration } = next.route;
+      visitedThreadIds.add(childThreadId);
+      if (entry.item.type !== "tool_call") continue;
+      const toolCall = entry.item;
+      this.registerSubAgentToolCall({
+        timelineItem: toolCall,
+        rawItem: { agentThreadId: childThreadId },
+        childThreadIds: [childThreadId],
+        parentCallId: next.parentCallId,
+        parentSubagentId: next.parentSubagentId,
+        deferUpsert: true,
       });
-      this.registerPersistedChild(next.route, next.parentCallId, next.parentSubagentId, childTurn);
-      for (const route of descendants.get(childThreadId) ?? []) {
-        queue.push({
-          route,
-          parentCallId: next.route.toolCall.callId,
-          parentSubagentId: childThreadId,
-        });
-      }
-      if (childTurn && childTurn.latestStatus !== "running") continue;
-      for (const route of await this.restoreSubagentHistory(client, next.route)) {
-        const queued = queue.find((entry) => entry.route.childThreadId === route.childThreadId);
+      const state = this.subAgentCallsByCallId.get(toolCall.callId);
+      if (!state?.childThreadIds.has(childThreadId)) continue;
+
+      const history = await this.readOrDeferSubAgentHistory(
+        client,
+        childThreadId,
+        legacyCollaboration,
+      );
+      this.restorePersistedSubAgentStatus(state, toolCall, history.status, legacyCollaboration);
+      const childRoutes = new Map(
+        (descendants.get(childThreadId) ?? []).map((route) => [route.childThreadId, route]),
+      );
+      for (const route of history.routes) childRoutes.set(route.childThreadId, route);
+      for (const route of childRoutes.values()) {
+        const queued = queue.find((pending) => pending.route.childThreadId === route.childThreadId);
         if (queued) {
           queued.route = route;
           continue;
         }
-        queue.push({
-          route,
-          parentCallId: next.route.toolCall.callId,
-          parentSubagentId: next.route.childThreadId,
-        });
+        queue.push({ route, parentCallId: toolCall.callId, parentSubagentId: childThreadId });
       }
+      replayed.push({ route: next.route, state, timeline: history.timeline });
     }
-  }
-
-  private registerPersistedChild(
-    route: PersistedSubAgentRoute,
-    parentCallId: string | null,
-    parentSubagentId: string | null,
-    childTurn: Awaited<ReturnType<typeof readCodexLatestTurn>> | null,
-  ): void {
-    const childThreadId = route.childThreadId;
-    const lastTurnId = childTurn?.lastTurnId;
-    const latestStatus = childTurn?.latestStatus;
-    if (latestStatus) {
-      route.toolCall.status = latestStatus;
-      route.toolCall.error = latestStatus === "failed" ? { message: "Sub-agent failed" } : null;
+    // Settle nested cards before emitting the parent timelines that contain them.
+    for (const { route, state } of replayed) {
+      route.entry.item = state.toolCall;
     }
-    this.registerSubAgentToolCall({
-      timelineItem: route.toolCall,
-      rawItem: { agentThreadId: childThreadId },
-      parentCallId: parentCallId,
-      parentSubagentId: parentSubagentId,
-    });
-    if (lastTurnId && latestStatus !== "running") {
-      // Freeze the history boundary. Later turns stream normally, so opening this child
-      // can prepend old history without replaying or duplicating those live messages.
-      this.deferredSubagentTurns.set(childThreadId, lastTurnId);
-    }
-  }
-
-  private async restoreSubagentHistory(
-    client: CodexAppServerClientLike,
-    route: PersistedSubAgentRoute,
-  ): Promise<PersistedSubAgentRoute[]> {
-    try {
-      const history = await loadCodexThreadHistoryTimeline({
-        threadId: route.childThreadId,
-        cwd: this.config.cwd ?? null,
-        client,
-      });
-      this.rememberOlderHistoryCursor(route.childThreadId, history.nextCursor);
-      for (const entry of history.timeline) {
+    for (const { route, state, timeline } of replayed) {
+      this.emitProviderSubagentUpsert(route.childThreadId, state, state.toolCall.status);
+      for (const entry of timeline) {
         this.emitProviderSubagentTimeline(route.childThreadId, entry.item, entry.timestamp);
       }
-      if (history.latestTurnStatus) {
-        route.toolCall.status = history.latestTurnStatus;
-        route.toolCall.error =
-          history.latestTurnStatus === "failed" ? { message: "Sub-agent failed" } : null;
-        this.emitSubAgentActivityUpdate(route.toolCall.callId, history.latestTurnStatus, {
-          reopen: true,
+    }
+  }
+
+  private async readOrDeferSubAgentHistory(
+    client: CodexAppServerClientLike,
+    childThreadId: string,
+    legacyCollaboration: boolean,
+  ): Promise<{
+    status: CodexHistoryStatus | null;
+    timeline: readonly PersistedTimelineEntry[];
+    routes: readonly PersistedSubAgentRoute[];
+  }> {
+    // A rewound parent may have recorded a terminal child before the child resumed.
+    const metadata = legacyCollaboration
+      ? await readCodexHistoryMetadata(client, childThreadId).catch((error) => {
+          this.logger.trace({ err: error, childThreadId }, "Failed to read Codex child metadata");
+          return undefined;
+        })
+      : undefined;
+    const active = toObjectRecord(metadata?.status)?.type === "active";
+    const childTurn = active
+      ? null
+      : await readCodexLatestTurn(client, childThreadId).catch((error) => {
+          this.logger.trace(
+            { err: error, childThreadId },
+            "Failed to read persisted Codex child status",
+          );
+          return null;
         });
-      }
-      return history.subAgentRoutes;
-    } catch (error) {
+    if (childTurn?.lastTurnId && childTurn.latestStatus !== "running") {
+      // Freeze the saved history boundary while subsequent turns stream normally.
+      this.deferredSubagentTurns.set(childThreadId, childTurn.lastTurnId);
+      return { status: childTurn.latestStatus, timeline: [], routes: [] };
+    }
+    const history = await loadCodexThreadHistoryTimeline({
+      client,
+      threadId: childThreadId,
+      cwd: this.config.cwd ?? null,
+      metadata,
+    }).catch((error) => {
       this.logger.trace(
-        { err: error, childThreadId: route.childThreadId },
+        { err: error, childThreadId },
         "Failed to load persisted Codex child history",
       );
-      return [];
+      return null;
+    });
+    if (history) this.rememberOlderHistoryCursor(childThreadId, history.nextCursor);
+    const restored = history ?? { latestTurnStatus: null, timeline: [], subAgentRoutes: [] };
+    const status = active ? "running" : (childTurn?.latestStatus ?? restored.latestTurnStatus);
+    return {
+      // An unfinished on-disk turn alone does not prove a legacy child is still active.
+      status: legacyCollaboration && !active && status === "running" ? null : status,
+      timeline: restored.timeline,
+      routes: restored.subAgentRoutes,
+    };
+  }
+
+  private restorePersistedSubAgentStatus(
+    state: CodexSubAgentCallState,
+    toolCall: ToolCallTimelineItem,
+    status: CodexHistoryStatus | null,
+    legacyCollaboration: boolean,
+  ): void {
+    if (status === null) return;
+    if (legacyCollaboration) {
+      restoreCollabAgentCallFromChildHistory(state, toolCall, status);
+    } else if (state.toolCall === toolCall) {
+      state.toolCall =
+        status === "failed"
+          ? { ...toolCall, status, error: { message: "Sub-agent failed" } }
+          : { ...toolCall, status, error: null };
     }
   }
 
@@ -4818,15 +5071,17 @@ export class CodexAppServerAgentSession implements AgentSession {
     });
     // Preserve the real spawn item identities once the direct parent's history is opened.
     for (const route of history.subAgentRoutes) {
+      const toolCall = route.entry.item;
+      if (toolCall.type !== "tool_call") continue;
       const callId = this.subAgentCallIdByChildThreadId.get(route.childThreadId);
       const state = callId ? this.subAgentCallsByCallId.get(callId) : undefined;
       if (!state) continue;
-      route.toolCall.status = state.toolCall.status;
-      route.toolCall.error = state.toolCall.error;
-      if (callId === route.toolCall.callId) continue;
+      toolCall.status = state.toolCall.status;
+      toolCall.error = state.toolCall.error;
+      if (callId === toolCall.callId) continue;
       this.subAgentCallsByCallId.delete(state.callId);
-      state.callId = route.toolCall.callId;
-      state.toolCall = route.toolCall;
+      state.callId = toolCall.callId;
+      state.toolCall = toolCall;
       this.subAgentCallsByCallId.set(state.callId, state);
       const parent = state.parentCallId
         ? this.subAgentCallsByCallId.get(state.parentCallId)
@@ -4902,6 +5157,7 @@ export class CodexAppServerAgentSession implements AgentSession {
   private threadResumeParams(threadId: string): Record<string, unknown> {
     const params: Record<string, unknown> = {
       threadId,
+      cwd: this.config.cwd ?? null,
       excludeTurns: true,
       initialTurnsPage: { limit: 1, sortDirection: "desc", itemsView: "notLoaded" },
     };
@@ -4920,7 +5176,7 @@ export class CodexAppServerAgentSession implements AgentSession {
       // the unnamespaced key emitted by earlier Paseo versions.
       params.modelProvider = this.deps.customCodexConfig.model_provider;
     }
-    const developerInstructions = composeAgentSystemPrompt(this.config);
+    const developerInstructions = this.threadDeveloperInstructions();
     if (developerInstructions) {
       params.developerInstructions = developerInstructions;
     }
@@ -5310,7 +5566,7 @@ export class CodexAppServerAgentSession implements AgentSession {
       // outlives it into the new turn.
       await this.waitForInterruptedTurnCleanup();
       if (pendingStart.cancelRequested) {
-        throw new Error("Codex turn start was interrupted before reaching Codex");
+        throw new AgentTurnStartCanceledError();
       }
       const response = await this.client.request(
         "turn/start",
@@ -5604,7 +5860,8 @@ export class CodexAppServerAgentSession implements AgentSession {
   /**
    * A speed the new model does not offer turns into Normal and is reported, so choosing a model
    * that does offer it again does not bring the paid tier back. It is reported as Normal rather
-   * than removed so a configured default cannot fill the old speed back in.
+   * than removed so a configured default cannot fill the old speed back in. Flex survives model switches
+   * on Codex versions that support it independently of the catalog.
    */
   private dropUnavailableServiceTier(): void {
     const requested = this.requestedServiceTier;
@@ -5664,7 +5921,7 @@ export class CodexAppServerAgentSession implements AgentSession {
 
   private isServiceTierAvailable(tier: string | null): boolean {
     if (tier === null || tier === "default") return true;
-    const tiers = this.currentServiceTiers();
+    const tiers = this.offeredServiceTiers();
     const namesFast = tier === "fast" && tiers.some((entry) => entry.name.toLowerCase() === "fast");
     return namesFast || tiers.some((entry) => entry.id === tier);
   }
@@ -5986,7 +6243,7 @@ export class CodexAppServerAgentSession implements AgentSession {
       model: this.config.model ?? null,
       serviceTier: this.serviceTier,
       config: this.buildCodexInnerConfig(),
-      developerInstructions: composeAgentSystemPrompt(this.config),
+      developerInstructions: this.threadDeveloperInstructions(),
       userMessageTurns: this.codexUserMessageTurns(),
       threadRollbackAvailable: this.threadRollbackAvailable,
       setThreadId: async (threadId) => {
@@ -6669,7 +6926,7 @@ export class CodexAppServerAgentSession implements AgentSession {
     const approvalPolicy = this.hasWorkflowModeOverride ? preset.approvalPolicy : undefined;
     const sandbox = this.hasWorkflowModeOverride ? preset.sandbox : undefined;
     const innerConfig = this.buildCodexInnerConfig();
-    const developerInstructions = composeAgentSystemPrompt(this.config);
+    const developerInstructions = this.threadDeveloperInstructions();
     const params: Record<string, unknown> = {
       model,
       cwd: this.config.cwd ?? null,
@@ -6694,12 +6951,25 @@ export class CodexAppServerAgentSession implements AgentSession {
     if (this.deps.customCodexConfig) {
       Object.assign(innerConfig, this.deps.customCodexConfig);
     }
-    if (this.config.mcpServers) {
-      const mcpServers: Record<string, CodexMcpServerConfig> = {};
-      for (const [name, serverConfig] of Object.entries(this.config.mcpServers)) {
-        mcpServers[name] = toCodexMcpConfig(serverConfig);
+    const mcpEntries = Object.entries(this.config.mcpServers ?? {});
+    if (mcpEntries.length > 0) {
+      // Emit per-server dotted overrides (`mcp_servers.<name>`) instead of a
+      // whole-table `mcp_servers` object so alias-level `-c mcp_servers.*` CLI
+      // overrides survive in Codex's `build_cli_overrides_layer`. Fall back to
+      // a whole table only when a server name contains `.`, which Codex's
+      // `path.split('.')` cannot address as a single segment.
+      const hasDottedServerName = mcpEntries.some(([name]) => name.includes("."));
+      if (hasDottedServerName) {
+        const mcpServers: Record<string, CodexMcpServerConfig> = {};
+        for (const [name, serverConfig] of mcpEntries) {
+          mcpServers[name] = toCodexMcpConfig(serverConfig);
+        }
+        innerConfig.mcp_servers = mcpServers;
+      } else {
+        for (const [name, serverConfig] of mcpEntries) {
+          innerConfig[`mcp_servers.${name}`] = toCodexMcpConfig(serverConfig);
+        }
       }
-      innerConfig.mcp_servers = mcpServers;
     }
     const configured = applyCodexToolPolicy(innerConfig, this.config.toolPolicy);
     return Object.keys(configured).length > 0 ? configured : null;
@@ -6765,6 +7035,10 @@ export class CodexAppServerAgentSession implements AgentSession {
   }
 
   private async processNotification(method: string, params: unknown): Promise<void> {
+    if (method === CODEX_MCP_STARTUP_STATUS_METHOD) {
+      this.logMcpStartupStatus(params);
+      return;
+    }
     const notificationParams = toObjectRecord(params);
     if (method === "serverRequest/resolved" && typeof notificationParams?.requestId === "number") {
       const requestId = this.mcpElicitationPermissionIds.get(notificationParams.requestId);
@@ -7038,8 +7312,10 @@ export class CodexAppServerAgentSession implements AgentSession {
   private registerSubAgentToolCall(params: {
     timelineItem: ToolCallTimelineItem;
     rawItem: { [key: string]: unknown };
+    childThreadIds: readonly string[];
     parentCallId: string | null;
     parentSubagentId: string | null;
+    deferUpsert?: boolean;
   }): string[] {
     const { timelineItem, rawItem, parentCallId, parentSubagentId } = params;
     if (timelineItem.detail.type !== "sub_agent") {
@@ -7071,16 +7347,9 @@ export class CodexAppServerAgentSession implements AgentSession {
     }
     this.subAgentCallsByCallId.set(timelineItem.callId, state);
 
-    const receiverThreadIds = Array.isArray(rawItem.receiverThreadIds)
-      ? rawItem.receiverThreadIds.filter((value): value is string => typeof value === "string")
-      : [];
-    const agentThreadId =
-      typeof rawItem.agentThreadId === "string" && rawItem.agentThreadId.length > 0
-        ? rawItem.agentThreadId
-        : null;
-    const childThreadIds = Array.from(
-      new Set(agentThreadId ? [...receiverThreadIds, agentThreadId] : receiverThreadIds),
-    ).filter((threadId) => threadId !== this.currentThreadId);
+    const childThreadIds = Array.from(new Set(params.childThreadIds)).filter(
+      (threadId) => threadId !== this.currentThreadId,
+    );
     for (const receiverThreadId of childThreadIds) {
       const owningCallId = this.subAgentCallIdByChildThreadId.get(receiverThreadId);
       if (owningCallId && owningCallId !== timelineItem.callId) {
@@ -7088,12 +7357,43 @@ export class CodexAppServerAgentSession implements AgentSession {
       }
       this.subAgentCallIdByChildThreadId.set(receiverThreadId, timelineItem.callId);
       state.childThreadIds.add(receiverThreadId);
-      this.emitProviderSubagentUpsert(receiverThreadId, state, timelineItem.status);
+      if (!params.deferUpsert) {
+        this.emitProviderSubagentUpsert(receiverThreadId, state, timelineItem.status);
+      }
     }
     return childThreadIds;
   }
 
+  private handleRegisteredCollabAgentControl(
+    rawItem: { [key: string]: unknown },
+    control: CodexCollabAgentControl,
+  ): boolean {
+    if (control.kind === "submission") return false;
+    for (const update of control.updates) {
+      const callId = this.subAgentCallIdByChildThreadId.get(update.threadId);
+      if (!callId) continue;
+      const state = this.subAgentCallsByCallId.get(callId);
+      if (!state) continue;
+      const status = resolveCodexCollabAgentUpdate(state.toolCall.status, update);
+      if (status !== state.toolCall.status) {
+        this.emitSubAgentActivityUpdate(callId, status);
+      }
+    }
+    // A control rendered at start must also render its completion, even if
+    // Codex's final result lists fewer receivers than its started record.
+    const hasOwnCard = typeof rawItem.id === "string" && this.subAgentCallsByCallId.has(rawItem.id);
+    return (
+      !hasOwnCard &&
+      control.childThreadIds.length > 0 &&
+      control.childThreadIds.every((id) => this.subAgentCallIdByChildThreadId.has(id))
+    );
+  }
+
   private handleRegisteredSubAgentActivity(rawItem: { [key: string]: unknown }): boolean {
+    const control = readCodexCollabAgentControl(rawItem);
+    if (control) {
+      return this.handleRegisteredCollabAgentControl(rawItem, control);
+    }
     const activity = readCodexSubAgentActivity(rawItem);
     if (!activity) {
       return false;
@@ -8111,6 +8411,7 @@ export class CodexAppServerAgentSession implements AgentSession {
         ? this.registerSubAgentToolCall({
             timelineItem,
             rawItem: parsed.item,
+            childThreadIds: readCodexSpawnedSubAgentThreadIds(parsed.item),
             parentCallId: childSubAgentCallId,
             parentSubagentId: resolveCodexParentSubagentId(childSubAgentCallId, parsed.threadId),
           })
@@ -8284,6 +8585,7 @@ export class CodexAppServerAgentSession implements AgentSession {
     const registeredChildThreadIds = this.registerSubAgentToolCall({
       timelineItem,
       rawItem: parsed.item,
+      childThreadIds: readCodexSpawnedSubAgentThreadIds(parsed.item),
       parentCallId: childSubAgentCallId,
       parentSubagentId: resolveCodexParentSubagentId(childSubAgentCallId, parsed.threadId),
     });
@@ -8352,6 +8654,30 @@ export class CodexAppServerAgentSession implements AgentSession {
     const item = clientMessageId ? { ...timelineItem, clientMessageId } : timelineItem;
     this.activeClientMessageId = null;
     this.emitEvent({ type: "timeline", provider: CODEX_PROVIDER, item });
+  }
+
+  private logMcpStartupStatus(params: unknown): void {
+    const parsed = CodexMcpStartupStatusSchema.safeParse(params);
+    if (!parsed.success) {
+      this.logger.trace("Invalid Codex MCP server startup status");
+      return;
+    }
+    const { name, threadId, status, error, failureReason } = parsed.data;
+    const context = {
+      agentId: this.agentId,
+      provider: CODEX_PROVIDER,
+      sessionId: threadId ?? this.currentThreadId,
+      serverName: name,
+      status,
+    };
+    if (status === "failed") {
+      this.logger.warn(
+        { ...context, error: summarizeCodexMcpStartupError(error, failureReason) },
+        "Codex MCP server startup failed",
+      );
+      return;
+    }
+    this.logger.debug(context, "Codex MCP server startup status updated");
   }
 
   private warnUnknownNotificationMethod(method: string, params: unknown): void {
@@ -8693,9 +9019,71 @@ export class CodexAppServerAgentSession implements AgentSession {
   }
 }
 
+const CODEX_INSTALL_URL = "https://developers.openai.com/codex/cli";
+
+/** `codex --version` prints `codex-cli <version>`; report the version part. */
+function readCodexVersionLabel(output: string): string | undefined {
+  const line = output.split("\n")[0]?.trim() ?? "";
+  return line.replace(/^codex-cli\s+/i, "") || undefined;
+}
+
+type InstalledCodex =
+  | { status: "not_installed" }
+  | { status: "installed"; version: string | undefined };
+
+/**
+ * The release Codex's own updater offers: the Homebrew cask for cask installs, which lags
+ * upstream, otherwise the latest GitHub release, tagged `rust-v<version>`.
+ */
+const lookupLatestCodexRelease: LatestReleaseLookup = async ({ executablePath, signal }) => {
+  const cask = homebrewCaskOf(executablePath);
+  if (cask) return fetchHomebrewCaskVersion(cask, signal);
+  const tag = await fetchReleaseField({
+    url: "https://api.github.com/repos/openai/codex/releases/latest",
+    field: "tag_name",
+    signal,
+  });
+  return tag.replace(/^rust-v/, "");
+};
+
 export class CodexAppServerAgentClient implements AgentClient {
   readonly provider = CODEX_PROVIDER;
   readonly capabilities = CODEX_APP_SERVER_CAPABILITIES;
+  readonly installation: AgentClientInstallation = {
+    installUrl: CODEX_INSTALL_URL,
+    updateUrl: CODEX_INSTALL_URL,
+    inspect: async ({ signal }) => {
+      const installed = await this.readInstalledCodex(signal);
+      return installed.status === "installed"
+        ? { status: "installed", version: installed.version }
+        : installed;
+    },
+    checkForUpdates: async ({ installedVersion, signal }) => {
+      const installed = await this.resolveInstalledCommand();
+      if (!installed) return { status: "unknown", message: "Codex is not installed" };
+      const lookup = this.deps.lookupLatestRelease ?? lookupLatestCodexRelease;
+      const latest = await lookup({
+        executablePath: await resolveExecutablePath(installed.executable),
+        signal,
+      });
+      return compareWithLatestRelease({ installed: installedVersion, latest });
+    },
+    // `codex update` picks the updater for the install method: npm, bun, pnpm, Homebrew or the
+    // standalone installer, and exits non-zero with a reason when it cannot tell.
+    update: async (context) => {
+      const command = await this.resolveInstalledCommand();
+      if (!command) return { status: "failed", message: "Codex is not installed" };
+      return runUpdateCommand(
+        {
+          command: command.command,
+          args: [...command.args, "update"],
+          env: createProviderEnvSpec({ runtimeSettings: this.runtimeSettings }),
+          successMessage: updatedForNewAgents("Codex"),
+        },
+        context,
+      );
+    },
+  };
   private goalsEnabledPromise: Promise<boolean> | null = null;
   private autoReviewEnabledPromise: Promise<boolean> | null = null;
 
@@ -8704,6 +9092,39 @@ export class CodexAppServerAgentClient implements AgentClient {
     private readonly runtimeSettings?: ProviderRuntimeSettings,
     private readonly deps: CodexAppServerAgentDeps = {},
   ) {}
+
+  private async readInstalledCodex(signal: AbortSignal): Promise<InstalledCodex> {
+    const installed = await this.resolveInstalledCommand();
+    if (!installed) return { status: "not_installed" };
+    const output = await readCommandVersionOutput({
+      command: installed.command,
+      args: [...installed.args, "--version"],
+      env: this.runtimeSettings?.env,
+      signal,
+    });
+    return {
+      status: "installed",
+      version: readCodexVersionLabel(output),
+    };
+  }
+
+  /** The command a session would launch, or null when Codex is not installed. */
+  private async resolveInstalledCommand(): Promise<{
+    command: string;
+    args: string[];
+    executable: string;
+  } | null> {
+    const launch = await resolveCodexLaunch(this.runtimeSettings);
+    const availability = await checkCodexLaunchAvailable(launch);
+    if (!availability.available) return null;
+    const command =
+      launch.source === "override" ? launch.command : (availability.resolvedPath ?? launch.command);
+    return {
+      command,
+      args: [...launch.args],
+      executable: availability.resolvedPath ?? command,
+    };
+  }
 
   private sessionDeps(launchEnv: Record<string, string> | undefined): CodexAppServerAgentDeps {
     return {
@@ -8773,6 +9194,7 @@ export class CodexAppServerAgentClient implements AgentClient {
     environment: Record<string, string>;
     goalsEnabled?: boolean;
     agentId?: string;
+    wrap?: AgentLaunchContext["wrap"];
   }): Promise<() => ChildProcessWithoutNullStreams> {
     const processPort = this.deps.appServerProcess ?? defaultCodexAppServerProcess;
     const launchPrefix = await processPort.resolvePrefix({ runtimeSettings: this.runtimeSettings });
@@ -8786,14 +9208,17 @@ export class CodexAppServerAgentClient implements AgentClient {
           agentId: options.agentId,
           provider: CODEX_PROVIDER,
           launchPrefix,
+          wrap: options.wrap,
           goalsEnabled: options.goalsEnabled === true,
         },
         "provider.codex.spawn",
       );
+      // Every spawn from this closure, including reconnects and startup retries, carries the wrap.
       const child = processPort.spawn({
         command: launchPrefix.command,
         args,
         options: {
+          wrap: options.wrap,
           detached: process.platform !== "win32",
           stdio: ["pipe", "pipe", "pipe"],
           baseEnv: options.environment,
@@ -8840,6 +9265,7 @@ export class CodexAppServerAgentClient implements AgentClient {
       environment,
       goalsEnabled,
       agentId: launchContext?.agentId,
+      wrap: launchContext?.wrap,
     });
     const session = new CodexAppServerAgentSession(
       sessionConfig,
@@ -8877,6 +9303,7 @@ export class CodexAppServerAgentClient implements AgentClient {
       environment,
       goalsEnabled,
       agentId: launchContext?.agentId,
+      wrap: launchContext?.wrap,
     });
     const session = new CodexAppServerAgentSession(
       merged,
