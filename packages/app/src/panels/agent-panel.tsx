@@ -22,6 +22,7 @@ import { shallow, useShallow } from "zustand/shallow";
 import { useStoreWithEqualityFn } from "zustand/traditional";
 import { useAgentStreamTail } from "@/agent-stream/use-agent-stream-tail";
 import { AgentStreamView, type AgentStreamViewHandle } from "@/agent-stream/view";
+import { CHAT_COLUMN_RAIL_DATASET, ChatColumnRailSurface } from "@/chat-rail";
 import { ArchivedAgentCallout } from "@/components/archived-agent-callout";
 import { ComposerDock } from "@/composer/dock";
 import { FileDropZone } from "@/components/file-drop/file-drop-zone";
@@ -39,9 +40,17 @@ import {
   resolveComposerTrackTailClearance,
 } from "@/composer/pill-styles";
 import { getActiveMessageSubmissions } from "@/composer/submission/model";
-import { RewindComposerRestoreProvider } from "@/components/rewind/composer-restore";
+import {
+  RewindCommandCenterRegistration,
+  RewindComposerRestoreProvider,
+} from "@/components/rewind";
 import { useAgentDescriptor } from "@/agent-presentation";
-import { useToastHost, type ToastApi, type ToastState } from "@/components/toast-host";
+import {
+  useToastHost,
+  type DismissToastById,
+  type ToastApi,
+  type ToastState,
+} from "@/components/toast-host";
 import type { WorkspaceComposerAttachment } from "@/attachments/types";
 import { useWorkspaceAttachmentScopeKey } from "@/attachments/workspace-attachments-store";
 import { COMPACT_CONTENT_WIDTH, useIsCompactFormFactor } from "@/constants/layout";
@@ -57,6 +66,8 @@ import {
   type AgentScreenReadySyncState,
 } from "@/hooks/use-agent-screen-state-machine";
 import { useArchiveAgent } from "@/hooks/use-archive-agent";
+import { useWorkspaceArchiveUndoRestoringAgent } from "@/workspace/archive-undo";
+import { useStableEvent } from "@/hooks/use-stable-event";
 import { useContainerWidthBelow } from "@/hooks/use-container-width";
 import { reconcileMissingAgentStateWithPresentAgent } from "@/panels/agent-panel-load-state";
 import { TimelineSyncStatus } from "@/timeline/sync-status";
@@ -711,10 +722,22 @@ function ChatAgentContent({
   const historySyncGeneration = useSessionStore(
     (state) => state.sessions[serverId]?.historySyncGeneration ?? 0,
   );
-  const replicaTimelineStatus = useSessionStore((state) =>
-    agentId
-      ? selectAgentTimelineState(state.sessions[serverId], agentId).status
-      : ("cold" as const),
+  const { replicaTimelineStatus, hasImmediatelyRevealableHistory } = useSessionStore(
+    useShallow((state) => {
+      if (!agentId) {
+        return {
+          replicaTimelineStatus: "cold" as const,
+          hasImmediatelyRevealableHistory: false,
+        };
+      }
+      const timeline = selectAgentTimelineState(state.sessions[serverId], agentId);
+      return {
+        replicaTimelineStatus: timeline.status,
+        hasImmediatelyRevealableHistory:
+          timeline.status === "painted" ||
+          (timeline.status === "synced" && timeline.older === "none"),
+      };
+    }),
   );
   const hasAppliedAuthoritativeHistory = replicaTimelineStatus === "synced";
   const agentHistorySyncGeneration = useSessionStore((state) =>
@@ -864,10 +887,6 @@ function ChatAgentContent({
     streamViewRef.current?.scrollToBottom("message-sent");
   }, [agentId]);
 
-  const handleRewindComplete = useCallback(() => {
-    streamViewRef.current?.scrollToBottom("rewind");
-  }, []);
-
   const retryAgentLoad = useCallback(() => {
     setMissingAgentState({ kind: "idle" });
     if (!agentId || !viewedTimelineSync) return;
@@ -1015,14 +1034,13 @@ function ChatAgentContent({
       effectiveAgent={effectiveAgent}
       routeBottomAnchorRequest={routeBottomAnchorRequest}
       hasAppliedAuthoritativeHistory={hasAppliedAuthoritativeHistory}
-      hasCachedHistory={replicaTimelineStatus === "painted"}
+      hasCachedHistory={hasImmediatelyRevealableHistory}
       toastApi={toastApi}
       toast={toastState}
       dismiss={dismissToast}
       streamViewRef={streamViewRef}
       handleComposerHeightChange={handleComposerHeightChange}
       handleMessageSent={handleMessageSent}
-      handleRewindComplete={handleRewindComplete}
       timelineSync={isPaneVisible && viewState.tag === "ready" ? viewState.sync : null}
       showHistorySyncOverlay={showHistorySyncOverlay}
       showHistorySyncError={showHistorySyncError}
@@ -1054,7 +1072,6 @@ const ChatAgentReadyContent = memo(function ChatAgentReadyContent({
   streamViewRef,
   handleComposerHeightChange,
   handleMessageSent,
-  handleRewindComplete,
   timelineSync,
   showHistorySyncOverlay,
   showHistorySyncError,
@@ -1079,11 +1096,10 @@ const ChatAgentReadyContent = memo(function ChatAgentReadyContent({
   hasCachedHistory: boolean;
   toastApi: ToastApi;
   toast: ToastState | null;
-  dismiss: () => void;
+  dismiss: DismissToastById;
   streamViewRef: React.RefObject<AgentStreamViewHandle | null>;
   handleComposerHeightChange: (height: number) => void;
   handleMessageSent: () => void;
-  handleRewindComplete: () => void;
   timelineSync: AgentScreenReadySyncState | null;
   showHistorySyncOverlay: boolean;
   showHistorySyncError: boolean;
@@ -1101,7 +1117,28 @@ const ChatAgentReadyContent = memo(function ChatAgentReadyContent({
   // The dock lays out fullscreen for the same session the composer edits in.
   const composerEditingSession = useComposerEditingSession("chat");
   const isComposerFullscreen = useComposerFullscreen(composerEditingSession);
+  const isWorkspaceRestoring = useWorkspaceArchiveUndoRestoringAgent({
+    serverId,
+    workspaceId,
+    agentId,
+  });
   const hasActiveComposer = !agentState.archivedAt && !isArchivingCurrentAgent;
+  const focusRestoredComposer = useStableEvent(() => {
+    if (isPaneFocused && showsComposer && hasActiveComposer) {
+      composerEditingSession.focus();
+    }
+  });
+  const handleRewindComplete = useCallback(
+    (restoredComposerText: boolean) => {
+      streamViewRef.current?.scrollToBottom("rewind");
+      if (restoredComposerText) {
+        // Defer focus so the editor can apply the restored draft and the menu can start closing.
+        requestAnimationFrame(focusRestoredComposer);
+      }
+    },
+    [focusRestoredComposer, streamViewRef],
+  );
+  const hasAgentComposer = showsComposer && hasActiveComposer && !draft;
   const parentAgentId = useParentAgentId(serverId, agentId);
   // With a composer the parent is a pill above it; without one, the box takes the composer's place.
   const parentPillAgentId = showsComposer ? parentAgentId : null;
@@ -1161,6 +1198,7 @@ const ChatAgentReadyContent = memo(function ChatAgentReadyContent({
         serverId={serverId}
         isPaneFocused={isPaneFocused}
         isArchivingCurrentAgent={isArchivingCurrentAgent}
+        isWorkspaceRestoring={isWorkspaceRestoring}
         archivedAt={agentState.archivedAt}
         cwd={cwd}
         isSubmitLoading={false}
@@ -1249,7 +1287,11 @@ const ChatAgentReadyContent = memo(function ChatAgentReadyContent({
   );
 
   const dock = (
-    <ChatSurface disabled={isArchivingCurrentAgent} fullscreen={isComposerFullscreen}>
+    <ChatSurface
+      serverId={serverId}
+      disabled={isArchivingCurrentAgent}
+      fullscreen={isComposerFullscreen}
+    >
       {dockContent}
       {composerSection}
       {dockOverlay}
@@ -1262,6 +1304,15 @@ const ChatAgentReadyContent = memo(function ChatAgentReadyContent({
       setText={agentInputDraft.replaceText}
       onRewindComplete={handleRewindComplete}
     >
+      {hasAgentComposer ? (
+        <RewindCommandCenterRegistration
+          serverId={serverId}
+          agentId={agentId}
+          capabilities={agentState.capabilities}
+          timelineSync={timelineSync}
+          enabled={isPaneFocused}
+        />
+      ) : null}
       <View style={styles.root}>
         {dock}
 
@@ -1276,7 +1327,7 @@ const ChatAgentReadyContent = memo(function ChatAgentReadyContent({
     </RewindComposerRestoreProvider>
   );
   return wrapAgentCommandProvider({
-    enabled: showsComposer && hasActiveComposer && !draft,
+    enabled: hasAgentComposer,
     serverId,
     agentId,
     editingSession: composerEditingSession,
@@ -1310,10 +1361,12 @@ function wrapAgentCommandProvider({
 }
 
 function ChatSurface({
+  serverId,
   children,
   disabled,
   fullscreen,
 }: {
+  serverId: string;
   children: [ReactNode, ReactNode, ReactNode];
   disabled: boolean;
   fullscreen: boolean;
@@ -1322,9 +1375,11 @@ function ChatSurface({
   // closes everything the chat opened.
   return (
     <OverlayDismissalScope>
-      <FileDropZone style={styles.container} disabled={disabled}>
-        <ComposerDock fullscreen={fullscreen}>{children}</ComposerDock>
-      </FileDropZone>
+      <ChatColumnRailSurface serverId={serverId}>
+        <FileDropZone style={styles.container} disabled={disabled}>
+          <ComposerDock fullscreen={fullscreen}>{children}</ComposerDock>
+        </FileDropZone>
+      </ChatColumnRailSurface>
     </OverlayDismissalScope>
   );
 }
@@ -1338,7 +1393,7 @@ function TimelineSyncErrorCallout({
 }) {
   const { t } = useTranslation();
   return (
-    <View style={styles.timelineSyncCalloutRail}>
+    <View style={styles.timelineSyncCalloutRail} dataSet={CHAT_COLUMN_RAIL_DATASET}>
       <View style={styles.timelineSyncCalloutContent}>
         <View style={styles.timelineSyncCallout} testID="agent-timeline-sync-error">
           <Text style={styles.timelineSyncCalloutText}>
@@ -1535,6 +1590,7 @@ const AgentComposerSection = memo(function AgentComposerSection({
   serverId,
   isPaneFocused,
   isArchivingCurrentAgent,
+  isWorkspaceRestoring,
   archivedAt,
   cwd,
   isSubmitLoading,
@@ -1549,6 +1605,7 @@ const AgentComposerSection = memo(function AgentComposerSection({
   serverId: string;
   isPaneFocused: boolean;
   isArchivingCurrentAgent: boolean;
+  isWorkspaceRestoring: boolean;
   archivedAt: Date | null;
   cwd: string;
   isSubmitLoading: boolean;
@@ -1563,7 +1620,13 @@ const AgentComposerSection = memo(function AgentComposerSection({
     return null;
   }
   if (archivedAt) {
-    return <ArchivedAgentCallout serverId={serverId} agentId={agentId} />;
+    return (
+      <ArchivedAgentCallout
+        serverId={serverId}
+        agentId={agentId}
+        isWorkspaceRestoring={isWorkspaceRestoring}
+      />
+    );
   }
   if (isArchivingCurrentAgent) {
     return null;

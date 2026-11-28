@@ -3,6 +3,7 @@ import { dirname } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { timelineItemIdentity } from "@getpaseo/protocol/timeline-identity";
 import { continuesTimelineTurn, isTimelineTurnTrigger } from "@getpaseo/protocol/timeline-turn";
+import type { AgentMetric } from "./agent-sdk-types.js";
 import type { AgentTimelineRow } from "./agent-timeline-store-types.js";
 import {
   TimelineProjection,
@@ -67,6 +68,7 @@ export class TimelineCache {
       CREATE INDEX timeline_client_message ON timeline_rows(timeline, client_message_id);
       CREATE INDEX timeline_assistant_message ON timeline_rows(timeline, assistant_message_id, start);
       CREATE INDEX timeline_item_type ON timeline_rows(timeline, item_type, start);
+      CREATE INDEX timeline_turn ON timeline_rows(timeline, turn_id, start);
       CREATE INDEX timeline_end ON timeline_rows(timeline, end, start);
     `);
   }
@@ -131,6 +133,20 @@ export class CachedTimelineProjection {
       this.key,
       identity ?? "",
     );
+    if (
+      row.item.type === "assistant_message" &&
+      row.item.messageId !== undefined &&
+      prior.at(-1)?.item.type === "user_message"
+    ) {
+      // Only user rows can lie between chunks of one assistant message.
+      const [earlier] = this.read(
+        `SELECT value FROM timeline_rows WHERE timeline = ? AND assistant_message_id = ?
+         AND start = (SELECT max(start) FROM timeline_rows WHERE timeline = ? AND item_type <> 'user_message')`,
+        row.item.messageId,
+        this.key,
+      );
+      if (earlier) prior.unshift(earlier);
+    }
     const projection = new TimelineProjection();
     for (const previous of prior) projection.append(previous);
     projection.append(row);
@@ -210,6 +226,50 @@ export class CachedTimelineProjection {
     const enriched = { ...row, providerMessageId };
     this.save(enriched);
     return enriched;
+  }
+
+  stampTurnMetrics(metrics: AgentMetric[], turnId?: string): ProjectedTimelineRow | null {
+    const last =
+      (turnId === undefined
+        ? undefined
+        : this.read(
+            "SELECT value FROM timeline_rows WHERE timeline = ? AND turn_id = ? ORDER BY start DESC LIMIT 1",
+            turnId,
+          )[0]) ??
+      this.read(
+        "SELECT value FROM timeline_rows WHERE timeline = ? ORDER BY start DESC LIMIT 1",
+      )[0];
+    if (!last || (turnId !== undefined && last.turnId !== undefined && last.turnId !== turnId)) {
+      return null;
+    }
+
+    let footer: ProjectedTimelineRow | undefined =
+      last.item.type === "assistant_message" || last.item.type === "tool_call" ? last : undefined;
+    if (last.item.type !== "assistant_message") {
+      let nextTurnId = last.turnId;
+      let nextIsTrigger = isTimelineTurnTrigger(last.item);
+      // Inspect only metadata going back to the start of this projected turn.
+      const earlier = this.cache.db.prepare(
+        "SELECT start, turn_id, turn_trigger, item_type FROM timeline_rows WHERE timeline = ? AND start < ? ORDER BY start DESC",
+      );
+      for (const previous of earlier.iterate(this.key, last.seqStart)) {
+        const previousTurnId = typeof previous.turn_id === "string" ? previous.turn_id : undefined;
+        if (!continuesTimelineTurn(previousTurnId, nextTurnId, nextIsTrigger)) break;
+        if (previous.item_type === "assistant_message") {
+          footer = this.read(
+            "SELECT value FROM timeline_rows WHERE timeline = ? AND start = ?",
+            Number(previous.start),
+          )[0];
+          break;
+        }
+        nextTurnId = previousTurnId;
+        nextIsTrigger = previous.turn_trigger === 1;
+      }
+    }
+    if (!footer) return null;
+    const stamped = { ...footer, turnMetrics: metrics };
+    this.save(stamped);
+    return stamped;
   }
 
   private selectWholeTurnPage(
