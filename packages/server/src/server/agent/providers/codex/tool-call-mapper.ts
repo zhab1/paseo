@@ -1063,11 +1063,22 @@ function mapWebSearchItem(
 
 function mapCollabAgentToolCallItem(
   item: z.infer<typeof CodexCollabAgentToolCallItemSchema>,
-): ToolCallTimelineItem {
+): ToolCallTimelineItem | null {
   const status = resolveCollabAgentStatus(item);
+  // A mailbox wait gives no result in the collaboration item. Child outcomes
+  // arrive through their own activity, whether the wait wakes or times out.
+  if (
+    item.tool === "wait" &&
+    item.receiverThreadIds?.length === 0 &&
+    item.agentsStates &&
+    Object.keys(item.agentsStates).length === 0 &&
+    (status === "running" || status === "completed")
+  ) {
+    return null;
+  }
   const detail: ToolCallTimelineItem["detail"] = {
     type: "sub_agent",
-    subAgentType: "Sub-agent",
+    subAgentType: item.tool === "wait" ? "Wait for sub-agents" : "Sub-agent",
     ...(item.prompt ? { description: item.prompt } : {}),
     // COMPAT(subagent-log): remove after 2027-04-30.
     log: "",
