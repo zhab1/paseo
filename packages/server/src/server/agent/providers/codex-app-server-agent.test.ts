@@ -7362,8 +7362,8 @@ describe("Codex app-server provider", () => {
 
   test("continues Codex history at the saved older boundary after idle collection", async () => {
     const dir = await mkdtemp(path.join(tmpdir(), "codex-idle-history-"));
-    const logger = createTestLogger();
-    const storage = new AgentStorage(path.join(dir, "agents"), logger);
+    const fixtureLogger = createTestLogger();
+    const storage = new AgentStorage(path.join(dir, "agents"), fixtureLogger);
     const expected = Array.from({ length: 450 }, (_, index) => `message-${index}`);
     const options = {
       workspace: dir,
@@ -7406,8 +7406,8 @@ describe("Codex app-server provider", () => {
       await expect(runtime.closeIfEligible(() => true)).resolves.toBe(true);
       await ensureAgentLoaded(agentId, {
         agentManager: manager,
-        agentStorage: new AgentStorage(path.join(dir, "agents"), logger),
-        logger,
+        agentStorage: new AgentStorage(path.join(dir, "agents"), fixtureLogger),
+        logger: fixtureLogger,
         purpose: "history",
       });
 
@@ -7423,13 +7423,13 @@ describe("Codex app-server provider", () => {
 
       await manager.closeAgent(agentId);
       await storage.flush();
-      const coldStorage = new AgentStorage(path.join(dir, "agents"), logger);
+      const coldStorage = new AgentStorage(path.join(dir, "agents"), fixtureLogger);
       const cold = createReopenableCodexAgent({}, coldStorage, options);
       try {
         await ensureAgentLoaded(agentId, {
           agentManager: cold.manager,
           agentStorage: coldStorage,
-          logger,
+          logger: fixtureLogger,
           purpose: "history",
         });
         const coldTail = await cold.manager.fetchTimelinePage(agentId, {
