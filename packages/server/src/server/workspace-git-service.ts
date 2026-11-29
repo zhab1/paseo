@@ -1116,14 +1116,21 @@ export class WorkspaceGitServiceImpl implements WorkspaceGitService {
   }
 
   async resolveRepoRoot(cwd: string, options?: WorkspaceGitReadOptions): Promise<string> {
-    const snapshot = await this.getSnapshot(cwd, options);
-    if (!snapshot.git.isGit) {
+    const normalizedCwd = resolve(cwd);
+    // A cold default lookup only needs checkout identity. Full status and diff
+    // hydration shares a refresh queue with every observed workspace.
+    const checkout =
+      options?.force || this.getCachedSnapshot(normalizedCwd)
+        ? checkoutLiteFromGitSnapshot(
+            normalizedCwd,
+            (await this.getSnapshot(normalizedCwd, options)).git,
+          )
+        : await this.getCheckout(normalizedCwd);
+    if (!checkout.isGit) {
       throw new Error("Create worktree requires a git repository");
     }
 
-    return snapshot.git.isPaseoOwnedWorktree
-      ? (snapshot.git.mainRepoRoot ?? snapshot.git.repoRoot ?? resolve(cwd))
-      : (snapshot.git.repoRoot ?? resolve(cwd));
+    return checkout.isPaseoOwnedWorktree ? checkout.mainRepoRoot : checkout.worktreeRoot;
   }
 
   invalidateWorktrees(): void {

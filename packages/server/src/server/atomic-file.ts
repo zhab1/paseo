@@ -21,6 +21,7 @@ export async function writeFileAtomic(
   filePath: string,
   data: string | NodeJS.ArrayBufferView,
   operations: AtomicFileRuntime = runtime,
+  mode?: number,
 ): Promise<void> {
   await fs.mkdir(path.dirname(filePath), { recursive: true });
   const tempPath = path.join(
@@ -28,7 +29,8 @@ export async function writeFileAtomic(
     `.${path.basename(filePath)}.${process.pid}.${Date.now()}.${randomUUID()}.tmp`,
   );
   try {
-    await fs.writeFile(tempPath, data, "utf8");
+    await fs.writeFile(tempPath, data, { encoding: "utf8", mode });
+    if (mode !== undefined) await fs.chmod(tempPath, mode);
     await replaceFile(tempPath, filePath, operations);
   } catch (error) {
     await fs.rm(tempPath, { force: true });

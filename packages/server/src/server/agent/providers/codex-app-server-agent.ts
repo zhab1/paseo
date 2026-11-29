@@ -4923,11 +4923,23 @@ export class CodexAppServerAgentSession implements AgentSession {
     await this.readThreadHistory(this.client);
   }
 
+  private reusableDeferredCallId(
+    threadId: string,
+    rootRoutes: readonly PersistedSubAgentRoute[],
+    options?: { reuseDeferredRoutes: boolean },
+  ): string | undefined {
+    if (!options?.reuseDeferredRoutes || !this.deferredSubagentTurns.has(threadId))
+      return undefined;
+    if (rootRoutes.some((route) => route.childThreadId === threadId)) return undefined;
+    return this.subAgentCallIdByChildThreadId.get(threadId);
+  }
+
   private async loadPersistedSubAgentHistories(
     client: CodexAppServerClientLike,
     rootRoutes: readonly PersistedSubAgentRoute[],
     parentCallId: string | null,
     parentSubagentId: string | null,
+    options?: { reuseDeferredRoutes: boolean },
   ): Promise<void> {
     // Thread summaries include ownership even for grandchildren and archived children.
     // Discover them without reading their tool output or assistant messages.
@@ -4942,6 +4954,17 @@ export class CodexAppServerAgentSession implements AgentSession {
       if (!roots.has(route.childThreadId)) roots.set(route.childThreadId, route);
     }
     const queue = [...roots.values()].map((route) => ({ route, parentCallId, parentSubagentId }));
+    function enqueueChildren(
+      routes: Iterable<PersistedSubAgentRoute>,
+      owningCallId: string,
+      owningSubagentId: string,
+    ): void {
+      for (const route of routes) {
+        const queued = queue.find((pending) => pending.route.childThreadId === route.childThreadId);
+        if (queued) queued.route = route;
+        else queue.push({ route, parentCallId: owningCallId, parentSubagentId: owningSubagentId });
+      }
+    }
     const visitedThreadIds = new Set(this.currentThreadId ? [this.currentThreadId] : []);
     const replayed: {
       route: PersistedSubAgentRoute;
@@ -4956,6 +4979,12 @@ export class CodexAppServerAgentSession implements AgentSession {
       const { childThreadId, entry, legacyCollaboration } = next.route;
       visitedThreadIds.add(childThreadId);
       if (entry.item.type !== "tool_call") continue;
+      const knownCallId = this.reusableDeferredCallId(childThreadId, rootRoutes, options);
+      if (knownCallId) {
+        // Keep the saved turn and call identity while discovering newly listed descendants.
+        enqueueChildren(descendants.get(childThreadId) ?? [], knownCallId, childThreadId);
+        continue;
+      }
       const toolCall = entry.item;
       this.registerSubAgentToolCall({
         timelineItem: toolCall,
@@ -4978,14 +5007,7 @@ export class CodexAppServerAgentSession implements AgentSession {
         (descendants.get(childThreadId) ?? []).map((route) => [route.childThreadId, route]),
       );
       for (const route of history.routes) childRoutes.set(route.childThreadId, route);
-      for (const route of childRoutes.values()) {
-        const queued = queue.find((pending) => pending.route.childThreadId === route.childThreadId);
-        if (queued) {
-          queued.route = route;
-          continue;
-        }
-        queue.push({ route, parentCallId: toolCall.callId, parentSubagentId: childThreadId });
-      }
+      enqueueChildren(childRoutes.values(), toolCall.callId, childThreadId);
       replayed.push({ route: next.route, state, timeline: history.timeline });
     }
     // Settle nested cards before emitting the parent timelines that contain them.
@@ -5154,13 +5176,16 @@ export class CodexAppServerAgentSession implements AgentSession {
       const missingRoutes = page.subAgentRoutes.filter(
         (route) => !this.subAgentCallIdByChildThreadId.has(route.childThreadId),
       );
-      if (missingRoutes.length)
+      if (missingRoutes.length) {
+        // Keep established sibling history at its saved turn when adding older branches.
         await this.loadPersistedSubAgentHistories(
           client,
           missingRoutes,
           subagentId ? (this.subAgentCallIdByChildThreadId.get(subagentId) ?? null) : null,
           subagentId ?? null,
+          { reuseDeferredRoutes: true },
         );
+      }
       return page;
     });
     this.rememberOlderHistoryCursor(threadId, history.nextCursor);

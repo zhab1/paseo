@@ -34,6 +34,11 @@
       "source": "./src/server/daemon-instance.ts",
       "default": "./dist/server/server/daemon-instance.js"
     },
+    "./daemon-recovery": {
+      "types": "./dist/server/server/agent/recover-legacy-codex.d.ts",
+      "source": "./src/server/agent/recover-legacy-codex.ts",
+      "default": "./dist/server/server/agent/recover-legacy-codex.js"
+    },
     "./daemon-files": {
       "types": "./dist/server/server/daemon-files.d.ts",
       "source": "./src/server/daemon-files.ts",

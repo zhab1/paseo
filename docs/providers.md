@@ -659,6 +659,22 @@ interface AgentSession {
 
 Codex creates a thread before the first turn and saves its rollout at the first turn. Refreshing a loaded Codex chat with a missing handle can recover it from the same process's root thread and save it without interrupting the chat. A stored Codex runtime ID can also recover a missing handle because the adapter reports that ID only for a resumable root. When a saved conversation lacks confirmed root identity, Paseo keeps the existing data and reports that it cannot refresh or restore the chat.
 
+For a legacy chat whose stored persistence handle and runtime session ID are both missing, preview
+the original binding using the agent UUID and its original Codex account directory. The preview
+can run while the daemon is active. It checks the bounded retained logs from the original host,
+the local agent records, and the exact native root in `state_5.sqlite`. Retry if the evidence changes
+during the preview. The original account directory must have stayed with the same Codex account.
+The historical log records the thread UUID and does not contain a login identity.
+
+```bash
+paseo daemon recover-codex-handle <agent-id> --home <paseo-home> --codex-home <codex-home>
+```
+
+Run this on the original Linux daemon host as the owning user. To save the repair, stop the daemon
+and repeat with `--apply --thread-id <verified-thread-id>` using the UUID from the preview. The
+command takes the daemon lock and checks the binding again. The next history request can use the
+restored handle without submitting a turn.
+
 `setMode` and `setThinkingOption` may return an `AgentProviderNotice` when the provider knows the change needs user-facing context. For example, providers that stage changes until the next turn should return an `info` notice while a turn is already running. The app renders the notice generically as a toast; provider-specific lifecycle behavior stays in the provider implementation.
 
 ### Steps

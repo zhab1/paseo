@@ -196,6 +196,7 @@ function resolveOwnerPid(ownerPid?: number): number {
 
 interface AcquirePidLockOptions {
   ownerPid?: number;
+  exclusive?: boolean;
 }
 
 export function isSamePidLock(left: PidLockInfo, right: PidLockInfo): boolean {
@@ -213,9 +214,10 @@ async function clearExistingPidLock(
   pidPath: string,
   existingLock: PidLockInfo,
   lockOwnerPid: number,
+  exclusive: boolean,
 ): Promise<"already_owned" | "cleared"> {
   const lockOwnerRunning = isPidLockOwnerRunning(existingLock);
-  if (existingLock.pid === lockOwnerPid && lockOwnerRunning) {
+  if (!exclusive && existingLock.pid === lockOwnerPid && lockOwnerRunning) {
     await touchPidLockFile(pidPath);
     return "already_owned";
   }
@@ -280,7 +282,12 @@ export async function acquirePidLock(
   // Check if existing lock is stale
   const lockOwnerPid = resolveOwnerPid(options?.ownerPid);
   if (existingLock) {
-    const result = await clearExistingPidLock(pidPath, existingLock, lockOwnerPid);
+    const result = await clearExistingPidLock(
+      pidPath,
+      existingLock,
+      lockOwnerPid,
+      options?.exclusive === true,
+    );
     if (result === "already_owned") {
       return;
     }

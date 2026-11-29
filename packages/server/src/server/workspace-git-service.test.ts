@@ -269,6 +269,7 @@ function createGitHubServiceStub(): ForgeService {
 interface CreateServiceTestOptions {
   logger?: ReturnType<typeof createLogger>;
   subscribe?: ReturnType<typeof vi.fn>;
+  getCheckoutIdentity?: (cwd: string) => Promise<CheckoutIdentity>;
   getCheckoutStatus?: ReturnType<typeof vi.fn>;
   getCheckoutSnapshotFacts?: (cwd: string) => Promise<CheckoutSnapshotFacts>;
   getCheckoutShortstat?: ReturnType<typeof vi.fn>;
@@ -1146,6 +1147,76 @@ describe("WorkspaceGitServiceImpl", () => {
     expect(startedReads.filter((cwd) => cwd === fifthCwd)).toHaveLength(1);
 
     service.dispose();
+  });
+
+  test.each([true, false])(
+    "resolves a cold worktree repository root while sibling Git refreshes are blocked (owned: %s)",
+    async (isPaseoOwnedWorktree) => {
+      const source = path.resolve("/tmp/cold-source");
+      const mainRoot = path.resolve("/tmp/cold-main");
+      const otherCwds = Array.from({ length: WORKSPACE_GIT_REFRESH_CONCURRENCY }, (_, index) =>
+        path.resolve(`/tmp/observed-sibling-${index}`),
+      );
+      const release = createDeferred<void>();
+      const getCheckoutStatus = vi.fn(async (cwd: string) => {
+        if (cwd !== source) await release.promise;
+        return createCheckoutStatus(cwd);
+      });
+      const service = createService({
+        getCheckoutStatus,
+        getCheckoutIdentity: async (cwd) => ({
+          isGit: true,
+          repoRoot: cwd,
+          mainRepoRoot: mainRoot,
+          isPaseoOwnedWorktree,
+          currentBranch: "feature",
+          remoteUrl: null,
+        }),
+      });
+      const siblings = otherCwds.map((cwd) => service.getSnapshot(cwd, { includeForge: false }));
+      let root: Promise<string> | undefined;
+      try {
+        await vi.waitFor(() => expect(getCheckoutStatus).toHaveBeenCalledTimes(otherCwds.length));
+        root = service.resolveRepoRoot(`${source}${path.sep}nested${path.sep}..`);
+        await expect(Promise.race([root, setImmediate("blocked")])).resolves.toBe(
+          isPaseoOwnedWorktree ? mainRoot : source,
+        );
+      } finally {
+        release.resolve();
+        await Promise.allSettled([...siblings, root]);
+        await service.dispose();
+      }
+    },
+  );
+
+  test("a forced root lookup reflects checkout reclassification and disposal closes the lookup", async () => {
+    let isGit = true;
+    const service = createService({
+      getCheckoutStatus: vi.fn(async (cwd: string) =>
+        isGit ? createCheckoutStatus(cwd) : { isGit: false as const },
+      ),
+      getCheckoutSnapshotFacts: vi.fn(
+        async (cwd: string): Promise<CheckoutSnapshotFacts> =>
+          isGit ? createCheckoutSnapshotFacts(cwd) : { isGit: false },
+      ),
+    });
+    try {
+      await service.getSnapshot(REPO_CWD, { includeForge: false });
+      await expect(service.resolveRepoRoot(REPO_CWD)).resolves.toBe(REPO_CWD);
+
+      isGit = false;
+      await expect(
+        service.resolveRepoRoot(REPO_CWD, { force: true, reason: "checkout changed" }),
+      ).rejects.toBeInstanceOf(Error);
+      await expect(service.getSnapshot(REPO_CWD, { includeForge: false })).resolves.toMatchObject({
+        git: { isGit: false },
+      });
+    } finally {
+      await service.dispose();
+    }
+    await expect(service.resolveRepoRoot(REPO_CWD)).rejects.toMatchObject({
+      name: "WorkspaceGitServiceDisposedError",
+    });
   });
 
   test("bounds workspace observation setup pipelines", async () => {
