@@ -7360,6 +7360,102 @@ describe("Codex app-server provider", () => {
     },
   );
 
+  test("continues Codex history at the saved older boundary after idle collection", async () => {
+    const dir = await mkdtemp(path.join(tmpdir(), "codex-idle-history-"));
+    const fixtureLogger = createTestLogger();
+    const storage = new AgentStorage(path.join(dir, "agents"), fixtureLogger);
+    const expected = Array.from({ length: 450 }, (_, index) => `message-${index}`);
+    const options = {
+      workspace: dir,
+      appServerHandlers: fakeCodexThreadHistory({
+        "saved-thread": {
+          historyMode: "paginated",
+          turns: [
+            {
+              id: "saved-turn",
+              items: expected.map((id) => codexUserItem(id, id)),
+            },
+          ],
+        },
+      }),
+    };
+    const codex = createReopenableCodexAgent({}, storage, options);
+    const { manager, agentId } = codex;
+    const before = (
+      source: AgentManager,
+      page: Awaited<ReturnType<AgentManager["fetchTimelinePage"]>>,
+    ) =>
+      source.fetchTimelinePage(agentId, {
+        direction: "before",
+        cursor: { epoch: page.epoch, seq: page.startSeq! },
+        limit: 200,
+      });
+    try {
+      await manager.resumeAgentFromPersistence(codex.handle, codex.config, agentId, undefined, {
+        purpose: "history",
+      });
+      await manager.hydrateTimelineFromProvider(agentId);
+      const newest = await manager.fetchTimelinePage(agentId, { direction: "tail", limit: 200 });
+      expect(newest.rows[0]?.item).toMatchObject({ messageId: expected[250] });
+      const middle = await before(manager, newest);
+      expect(middle.rows[0]?.item).toMatchObject({ messageId: expected[50] });
+      expect(middle.hasOlder).toBe(true);
+
+      const [runtime] = manager.getRuntimeCleanupCandidates();
+      await expect(runtime.canStopRuntime?.()).resolves.toBe(true);
+      await expect(runtime.closeIfEligible(() => true)).resolves.toBe(true);
+      await ensureAgentLoaded(agentId, {
+        agentManager: manager,
+        agentStorage: new AgentStorage(path.join(dir, "agents"), fixtureLogger),
+        logger: fixtureLogger,
+        purpose: "history",
+      });
+
+      const oldest = await before(manager, middle);
+      expect(oldest.epoch).toBe(middle.epoch);
+      expect(oldest.rows[0]?.item).toMatchObject({ messageId: expected[0] });
+      expect(oldest.hasOlder).toBe(false);
+      expect(
+        manager
+          .getTimeline(agentId)
+          .flatMap((item) => (item.type === "user_message" ? [item.messageId] : [])),
+      ).toEqual(expected);
+
+      await manager.closeAgent(agentId);
+      await storage.flush();
+      const coldStorage = new AgentStorage(path.join(dir, "agents"), fixtureLogger);
+      const cold = createReopenableCodexAgent({}, coldStorage, options);
+      try {
+        await ensureAgentLoaded(agentId, {
+          agentManager: cold.manager,
+          agentStorage: coldStorage,
+          logger: fixtureLogger,
+          purpose: "history",
+        });
+        const coldTail = await cold.manager.fetchTimelinePage(agentId, {
+          direction: "tail",
+          limit: 200,
+        });
+        expect(coldTail.epoch).not.toBe(newest.epoch);
+        const coldMiddle = await before(cold.manager, coldTail);
+        const coldOldest = await before(cold.manager, coldMiddle);
+        expect(coldOldest.hasOlder).toBe(false);
+        expect(
+          cold.manager
+            .getTimeline(agentId)
+            .flatMap((item) => (item.type === "user_message" ? [item.messageId] : [])),
+        ).toEqual(expected);
+      } finally {
+        await cold.close();
+        await coldStorage.flush();
+      }
+    } finally {
+      await codex.close();
+      await storage.flush();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   test("continues older pages and preserves rewind targets across a config-only reload", async () => {
     const session = createSession();
     castInternals<{ savedThreadId: string }>(session).savedThreadId = "test-thread";

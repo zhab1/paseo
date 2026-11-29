@@ -575,6 +575,39 @@ describe("Codex collaboration history", () => {
     ).toEqual([{ id: "first", status: "completed" }]);
   });
 
+  test("replays a real child and its result without adding mailbox wait cards", async () => {
+    const history = await replay(
+      [
+        collab("spawnAgent", { first: "pendingInit" }, "spawn-first"),
+        collab("wait", {}, "mailbox-wait-1"),
+        collab("wait", {}, "mailbox-wait-2"),
+        collab("wait", { first: "completed" }, "wait-first"),
+      ],
+      {
+        first: {
+          turns: [
+            {
+              status: "completed",
+              items: [{ type: "agentMessage", id: "first-result", text: "Review complete." }],
+            },
+          ],
+        },
+      },
+      async (session) => {
+        expect(await session.getProviderSubagentHistory("first")).toMatchObject([
+          { item: { type: "assistant_message", text: "Review complete." } },
+        ]);
+      },
+    );
+    expect(
+      history.flatMap((event) =>
+        event.type === "timeline" && event.item.type === "tool_call"
+          ? [{ id: event.item.callId, status: event.item.status }]
+          : [],
+      ),
+    ).toEqual([{ id: "spawn-first", status: "completed" }]);
+  });
+
   test.each([
     ["shutdown", "canceled"],
     ["notFound", "failed"],
@@ -623,6 +656,9 @@ describe("Codex collaboration history", () => {
       const result = session.run("Wait for the children.");
       await appServer.waitForTurnStart();
       notify("item/completed", collab("spawnAgent", { first: "pendingInit" }, "spawn-first"));
+      const mailboxWait = collab("wait", {}, "mailbox-wait");
+      notify("item/started", { ...mailboxWait, status: "inProgress" });
+      notify("item/completed", mailboxWait);
       notify("item/started", {
         ...collab("wait", { first: "running", second: "running" }, "mixed-wait"),
         status: "inProgress",

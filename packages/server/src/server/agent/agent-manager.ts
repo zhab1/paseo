@@ -2778,6 +2778,16 @@ export class AgentManager {
     );
     await this.drainSessionEvents(agentId);
     if (canClose && !canClose()) return null;
+    // The projected rows survive this close. Capture their provider continuation
+    // before closing the session, which can clear its native thread identity.
+    let historyPersistence: AgentPersistenceHandle | null = null;
+    if (agent.session.loadOlderHistory) {
+      try {
+        historyPersistence = agent.session.describePersistence();
+      } catch (err) {
+        this.logger.warn({ err, agentId }, "Failed to capture provider history continuation");
+      }
+    }
     // Retain ownership until shutdown succeeds. A failed close may still own a
     // native writer, so publishing a resumable closed snapshot would orphan it.
     this.usageSession(agentId);
@@ -2792,6 +2802,9 @@ export class AgentManager {
     await this.drainSessionEvents(agentId);
     // A close that outlived shutdown no longer owns the recoverable snapshot.
     if (this.agents.get(agentId) !== agent) return null;
+    if (historyPersistence) {
+      agent.persistence = normalizePersistenceForConfig(historyPersistence, agent.config);
+    }
     this.cancelRunningProviderSubagents(agentId);
     // close() drops the session's subscribers before the provider could report an empty list.
     this.clearProviderBackgroundWork(agentId);

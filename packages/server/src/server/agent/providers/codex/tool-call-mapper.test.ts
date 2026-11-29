@@ -224,7 +224,42 @@ describe("codex tool-call mapper", () => {
         receiverThreadIds: ["child"],
         agentsStates: { child: { status: "completed" } },
       }),
-    ).toMatchObject({ callId: "wait-child", status: "completed" });
+    ).toMatchObject({
+      callId: "wait-child",
+      status: "completed",
+      detail: { subAgentType: "Wait for sub-agents" },
+    });
+  });
+
+  it("omits Codex mailbox waits that carry neither recipients nor outcomes", () => {
+    const wait = {
+      type: "collabAgentToolCall",
+      id: "mailbox-wait",
+      tool: "wait",
+      senderThreadId: "parent",
+      receiverThreadIds: [],
+      agentsStates: {},
+      prompt: null,
+    };
+
+    expect(mapCodexToolCallFromThreadItem({ ...wait, status: "inProgress" })).toBeNull();
+    expect(mapCodexToolCallFromThreadItem({ ...wait, status: "completed" })).toBeNull();
+    expect(mapCodexToolCallFromThreadItem({ ...wait, status: "failed" })).toMatchObject({
+      callId: "mailbox-wait",
+      status: "failed",
+      detail: { subAgentType: "Wait for sub-agents" },
+    });
+    expect(
+      mapCodexToolCallFromThreadItem({
+        ...wait,
+        status: "completed",
+        agentsStates: { child: { status: "completed" } },
+      }),
+    ).toMatchObject({
+      callId: "mailbox-wait",
+      status: "completed",
+      detail: { subAgentType: "Wait for sub-agents" },
+    });
   });
 
   it("maps collabAgentToolCall into canonical sub-agent detail", () => {

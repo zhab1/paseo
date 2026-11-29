@@ -9,6 +9,7 @@ import type { CurrentPullRequestStatus, ForgeService } from "../services/forge-s
 import { defaultForgeRegistry } from "../services/forge-registry.js";
 import {
   getCheckoutDiff as getCheckoutDiffUncached,
+  getCheckoutIdentity as getCheckoutIdentityUncached,
   getCheckoutSnapshotFacts as getCheckoutSnapshotFactsUncached,
   getCheckoutStatus as getCheckoutStatusUncached,
   resolveAbsoluteGitDir as resolveAbsoluteGitDirReal,
@@ -322,6 +323,7 @@ function createGitHubServiceStub(): ForgeService {
 interface CreateServiceOptions {
   subscribe?: ReturnType<typeof vi.fn>;
   getCheckoutSnapshotFacts?: ReturnType<typeof vi.fn>;
+  getCheckoutIdentity?: typeof getCheckoutIdentityUncached;
   getCheckoutStatus?: ReturnType<typeof vi.fn>;
   getCheckoutShortstat?: ReturnType<typeof vi.fn>;
   getCheckoutWorktreeState?: ReturnType<typeof vi.fn>;
@@ -347,6 +349,7 @@ function buildDefaultServiceDeps() {
       unsubscribe: vi.fn(async () => {}),
     })),
     getCheckoutSnapshotFacts: vi.fn(async (cwd: string) => createCheckoutFacts(cwd)),
+    getCheckoutIdentity: vi.fn(async (cwd: string) => createCheckoutStatus(cwd)),
     getCheckoutRefDerivedState: vi.fn(async (_cwd, facts, current) => ({
       ...current,
       upstreamStatus: facts.upstreamStatus,
@@ -1886,6 +1889,7 @@ describe("WorkspaceGitServiceImpl D2 read methods", () => {
     ];
     const listPaseoWorktrees = vi.fn(async () => worktrees);
     const service = createService({
+      getCheckoutIdentity: getCheckoutIdentityUncached,
       getCheckoutSnapshotFacts: getCheckoutSnapshotFactsUncached as never,
       getCheckoutStatus: getCheckoutStatusUncached as never,
       listPaseoWorktrees,
@@ -1938,36 +1942,36 @@ describe("WorkspaceGitServiceImpl D2 read methods", () => {
     service.dispose();
   });
 
-  test("resolveRepoRoot cold-loads, warms, forces, and coalesces through snapshots", async () => {
-    let nowMs = 0;
+  test("resolveRepoRoot reads cold identity, reuses snapshots, and coalesces forced reads", async () => {
     const checkoutDeferred = createDeferred<CheckoutStatusGit>();
-    const getCheckoutStatus = vi
-      .fn()
-      .mockImplementationOnce(async () => checkoutDeferred.promise)
-      .mockResolvedValue(createCheckoutStatus(REPO_CWD));
-    const service = createService({
-      getCheckoutStatus,
-      now: () => new Date(nowMs),
-    });
+    const getCheckoutStatus = vi.fn(() => checkoutDeferred.promise);
+    const getCheckoutIdentity = vi.fn(async (cwd: string) => createCheckoutStatus(cwd));
+    const service = createService({ getCheckoutIdentity, getCheckoutStatus });
 
-    const first = service.resolveRepoRoot(REPO_CWD);
-    const second = service.resolveRepoRoot(join(REPO_CWD, "."));
-    await vi.waitFor(() => {
+    try {
+      await expect(service.resolveRepoRoot(join(REPO_CWD, "."))).resolves.toBe(REPO_CWD);
+      expect(getCheckoutIdentity).toHaveBeenCalledWith(REPO_CWD, expect.anything());
+      expect(getCheckoutStatus).not.toHaveBeenCalled();
+
+      const options = { force: true, reason: "test" };
+      const forcedReads = Promise.allSettled([
+        service.resolveRepoRoot(REPO_CWD, options),
+        service.resolveRepoRoot(join(REPO_CWD, "."), options),
+      ]);
+      await vi.waitFor(() => expect(getCheckoutStatus).toHaveBeenCalledTimes(1));
+      checkoutDeferred.resolve(createCheckoutStatus(REPO_CWD));
+      await expect(forcedReads).resolves.toEqual([
+        { status: "fulfilled", value: REPO_CWD },
+        { status: "fulfilled", value: REPO_CWD },
+      ]);
+
+      await expect(service.resolveRepoRoot(REPO_CWD)).resolves.toBe(REPO_CWD);
+      expect(getCheckoutIdentity).toHaveBeenCalledTimes(1);
       expect(getCheckoutStatus).toHaveBeenCalledTimes(1);
-    });
-    await flushPromises();
-    expect(getCheckoutStatus).toHaveBeenCalledTimes(1);
-    checkoutDeferred.resolve(createCheckoutStatus(REPO_CWD));
-    await expect(Promise.all([first, second])).resolves.toEqual([REPO_CWD, REPO_CWD]);
-
-    nowMs = 1_000;
-    await service.resolveRepoRoot(REPO_CWD);
-    expect(getCheckoutStatus).toHaveBeenCalledTimes(1);
-
-    await service.resolveRepoRoot(REPO_CWD, { force: true, reason: "test" });
-    expect(getCheckoutStatus).toHaveBeenCalledTimes(2);
-
-    service.dispose();
+    } finally {
+      checkoutDeferred.resolve(createCheckoutStatus(REPO_CWD));
+      await service.dispose();
+    }
   });
 
   test("resolveRepoRemoteUrl reads remote URL through the snapshot cache", async () => {

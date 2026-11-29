@@ -7,6 +7,7 @@ import { CLIENT_CAPS } from "@getpaseo/protocol/client-capabilities";
 import { createDaemonTestContext } from "../test-utils/daemon-test-context.js";
 import { DaemonClient } from "../test-utils/daemon-client.js";
 import { createMessageCollector } from "../test-utils/message-collector.js";
+import { asInternals } from "../test-utils/class-mocks.js";
 import { CodexAppServerAgentSession } from "./providers/codex-app-server-agent.js";
 import { createFakeCodexAppServer } from "./providers/codex/test-utils/fake-app-server.js";
 import type { AgentClient, AgentStreamEvent } from "./agent-sdk-types.js";
@@ -266,6 +267,129 @@ test("opening a saved child through the daemon loads its history once", async ()
     expect(first.rows).toMatchObject([{ item: { text: "Saved answer" } }]);
     expect(second.rows).toEqual(first.rows);
     expect(childReads).toBe(1);
+    app.assertNoErrors();
+  } finally {
+    await ctx.cleanup();
+  }
+}, 30_000);
+
+test("older Codex pages restore newly discovered child branches without rereading known siblings", async () => {
+  const childReads: string[] = [];
+  let older = false;
+  const app = createFakeCodexAppServer({
+    "thread/read": () => ({ thread: { historyMode: "paginated" } }),
+    "thread/list": (params) => ({
+      data: (params as { archived?: boolean }).archived
+        ? []
+        : [
+            { id: "known", parentThreadId: "root" },
+            { id: "nested", parentThreadId: "older" },
+            ...(older
+              ? [
+                  { id: "new-sibling", parentThreadId: "root" },
+                  { id: "late-nested", parentThreadId: "known" },
+                ]
+              : []),
+          ],
+      nextCursor: null,
+    }),
+    "thread/turns/list": (params) => {
+      const { threadId } = params as { threadId: string };
+      if (threadId !== "root") childReads.push(threadId);
+      return { data: [{ id: `${threadId}-turn`, status: "completed" }], nextCursor: null };
+    },
+    "thread/items/list": (params) => {
+      const { cursor, limit } = params as { cursor?: string; limit: number };
+      const offset = Number(cursor ?? 0);
+      const count = Math.min(limit, 201 - offset);
+      const next = offset + count;
+      return {
+        data: Array.from({ length: count }, (_, i) => {
+          const index = offset + i;
+          return {
+            turnId: "root-turn",
+            item:
+              index === 200
+                ? {
+                    type: "subAgentActivity",
+                    id: "older-spawn",
+                    kind: "started",
+                    agentThreadId: "older",
+                    agentPath: "/root/older",
+                  }
+                : { type: "agentMessage", id: `message-${index}`, text: `Message ${index}` },
+          };
+        }),
+        nextCursor: next < 201 ? String(next) : null,
+      };
+    },
+  });
+  const session = new CodexAppServerAgentSession(
+    { provider: "codex", cwd: process.cwd() },
+    { sessionId: "root" },
+    pino({ level: "silent" }),
+    async () => app.child,
+  );
+  await session.connect();
+  const ctx = await createDaemonTestContext({
+    pluginsEnabled: false,
+    relayEnabled: false,
+    agentClients: {
+      codex: {
+        provider: "codex",
+        capabilities: session.capabilities,
+        isAvailable: async () => true,
+        createSession: async () => session,
+        resumeSession: async () => session,
+        fetchCatalog: async () => ({ models: [], modes: [] }),
+      },
+    },
+  });
+  try {
+    const manager = ctx.daemon.daemon.agentManager;
+    const agent = await manager.resumeAgentFromPersistence(
+      { provider: "codex", sessionId: "root" },
+      { cwd: process.cwd() },
+    );
+    await manager.hydrateTimelineFromProvider(agent.id);
+    expect(childReads.splice(0)).toEqual(["known"]);
+    const tail = await ctx.client.fetchAgentTimeline(agent.id, { limit: 200 });
+    older = true;
+    const page = await ctx.client.fetchAgentTimeline(agent.id, {
+      direction: "before",
+      cursor: { epoch: tail.epoch, seq: tail.window.minSeq },
+      limit: 40,
+      projection: "projected",
+      wholeTurns: true,
+    });
+    expect(page.entries[0]).toMatchObject({
+      item: { type: "tool_call", callId: "codex-subagent:older", status: "completed" },
+    });
+    expect(page.hasOlder).toBe(false);
+    expect(childReads.sort()).toEqual(["late-nested", "nested", "new-sibling", "older"]);
+    expect(manager.listProviderSubagents(agent.id)).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ id: "known", status: "completed" }),
+        expect.objectContaining({
+          id: "nested",
+          parentSubagentId: "older",
+        }),
+        expect.objectContaining({
+          id: "late-nested",
+          parentSubagentId: "known",
+        }),
+        expect.objectContaining({ id: "new-sibling", status: "completed" }),
+      ]),
+    );
+    const { subAgentCallsByCallId } = asInternals<{
+      subAgentCallsByCallId: Map<string, { parentCallId: string | null }>;
+    }>(session);
+    expect(subAgentCallsByCallId.get("codex-subagent:nested")?.parentCallId).toBe(
+      "codex-subagent:older",
+    );
+    expect(subAgentCallsByCallId.get("codex-subagent:late-nested")?.parentCallId).toBe(
+      "codex-subagent:known",
+    );
     app.assertNoErrors();
   } finally {
     await ctx.cleanup();
