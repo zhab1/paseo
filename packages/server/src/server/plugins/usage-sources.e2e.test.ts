@@ -7,8 +7,23 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { createServer } from "node:http";
 import { once } from "node:events";
 import { afterEach, expect, test, vi } from "vitest";
-import type { AgentSession, AgentUsageSession } from "../agent/agent-sdk-types.js";
+import { UsageReportChangedStatusPayloadSchema } from "@getpaseo/protocol/messages";
+import type {
+  AgentClient,
+  AgentSession,
+  AgentStreamEvent,
+  AgentStreamEventHandler,
+  AgentUsageSession,
+} from "../agent/agent-sdk-types.js";
 import type { ProviderOverride } from "../agent/provider-launch-config.js";
+import {
+  CLAUDE_USAGE_SOURCE_ID,
+  readClaudeRateLimitUsage,
+} from "../agent/providers/claude/rate-limit-usage.js";
+import {
+  CODEX_USAGE_SOURCE_ID,
+  readCodexRateLimitUsage,
+} from "../agent/providers/codex/rate-limit-usage.js";
 import { DaemonClient } from "../test-utils/daemon-client.js";
 import { createTestAgentClient } from "../test-utils/fake-agent-client.js";
 import { createTestPaseoDaemon } from "../test-utils/paseo-daemon.js";
@@ -153,8 +168,14 @@ export default function contribute(server) {
 
 const API_HOST_ENV = [
   "ANTHROPIC_BASE_URL",
+  "ANTHROPIC_API_KEY",
+  "ANTHROPIC_AUTH_TOKEN",
+  "CLAUDE_CODE_OAUTH_TOKEN",
   "CLAUDE_CODE_USE_BEDROCK",
   "CLAUDE_CODE_USE_VERTEX",
+  "CLAUDE_CODE_USE_FOUNDRY",
+  "CODEX_API_KEY",
+  "CODEX_ACCESS_TOKEN",
   "OPENAI_BASE_URL",
 ];
 
@@ -561,6 +582,17 @@ dns.lookup = function(host, ...args) {
             OPENROUTER_API_KEY: "fixture-openrouter",
             OPENROUTER_MANAGEMENT_KEY: "fixture-openrouter-management",
             CLAUDE_CONFIG_DIR: path.join(root, ".claude"),
+            // Clear ambient auth overrides (e.g. CI secrets) so local fixture credentials on disk are discovered.
+            CLAUDE_CODE_OAUTH_TOKEN: "",
+            ANTHROPIC_API_KEY: "",
+            ANTHROPIC_AUTH_TOKEN: "",
+            ANTHROPIC_BASE_URL: "",
+            CLAUDE_CODE_USE_BEDROCK: "",
+            CLAUDE_CODE_USE_VERTEX: "",
+            CLAUDE_CODE_USE_FOUNDRY: "",
+            CODEX_API_KEY: "",
+            CODEX_ACCESS_TOKEN: "",
+            OPENAI_BASE_URL: "",
             NODE_OPTIONS: `--require=${JSON.stringify(guard.replaceAll("\\", "/"))}`,
             https_proxy: `http://127.0.0.1:${address.port}`,
             no_proxy: "",
@@ -877,7 +909,7 @@ export default function contribute(server) {
 
 test("#3589: host usage lists each enabled custom provider with strict source scoping and secret stripping", async () => {
   for (const name of API_HOST_ENV) vi.stubEnv(name, undefined);
-  vi.stubEnv("ANTHROPIC_API_KEY", "shell-anthropic-secret");
+  vi.stubEnv("GITHUB_TOKEN", "shell-github-secret");
   vi.stubEnv("OPENAI_API_KEY", "shell-openai-secret");
   const root = await mkdtemp(path.join(os.tmpdir(), "usage-provider-env-"));
   const home = path.join(root, "home");
@@ -889,7 +921,7 @@ test("#3589: host usage lists each enabled custom provider with strict source sc
   await json(path.join(home, ".codex", "auth.json"), {
     tokens: { access_token: "fixture-codex", account_id: "chatgpt-default" },
   });
-  for (const name of ["work", "personal", "same", "off"]) {
+  for (const name of ["work", "personal", "same", "off", "oauth", "wrapper"]) {
     await json(path.join(dir(`claude-${name}`), ".credentials.json"), {
       claudeAiOauth: { accessToken: `fixture-${name}` },
     });
@@ -899,6 +931,9 @@ test("#3589: host usage lists each enabled custom provider with strict source sc
   });
   await json(path.join(dir("codex-work"), "auth.json"), {
     tokens: { access_token: "fixture-codex-work", account_id: "chatgpt-work" },
+  });
+  await json(path.join(dir("codex-wrapper"), "auth.json"), {
+    tokens: { access_token: "fixture-codex-wrapper", account_id: "chatgpt-wrapper" },
   });
 
   // Third-party spy plugin registering both an unscoped source and an unrelated-provider source.
@@ -947,7 +982,7 @@ export default function contribute(server) {
     fetchApi: `async function fetchApi(url, init) {
   const token = new Headers(init.headers).get('Authorization');
   if (String(url).endsWith('/profile')) {
-    const uuid = { 'Bearer fixture-work': 'work', 'Bearer fixture-personal': 'personal', 'Bearer fixture-off': 'off' }[token] || 'default';
+    const uuid = { 'Bearer fixture-work': 'work', 'Bearer fixture-personal': 'personal', 'Bearer fixture-off': 'off', 'Bearer fixture-oauth': 'oauth', 'Bearer fixture-wrapper': 'wrapper' }[token] || 'default';
     return new Response(JSON.stringify({ account: { uuid }, organization: { uuid: 'org' } }));
   }
   const pct = { 'Bearer fixture-work': 24, 'Bearer fixture-personal': 68, 'Bearer fixture-codex-work': 41 }[token] || 10;
@@ -963,10 +998,25 @@ export default function contribute(server) {
         label: "Claude (work)",
         env: {
           CLAUDE_CONFIG_DIR: dir("claude-work"),
-          ANTHROPIC_API_KEY: "secret-anthropic-work",
-          ANTHROPIC_AUTH_TOKEN: "secret-auth-work",
-          CLAUDE_CODE_OAUTH_TOKEN: "secret-oauth-work",
+          OPENAI_API_KEY: "secret-openai-work",
+          GITHUB_TOKEN: "secret-github-work",
           MY_SECRET: "secret-custom-work",
+        },
+      },
+      "claude-oauth": {
+        extends: "claude",
+        label: "Claude (OAuth token)",
+        env: {
+          CLAUDE_CONFIG_DIR: dir("claude-oauth"),
+          CLAUDE_CODE_OAUTH_TOKEN: "secret-oauth-work",
+        },
+      },
+      "claude-wrapper": {
+        extends: "claude",
+        label: "Claude (wrapper)",
+        command: ["/opt/homebrew/bin/teamclaude", "run", "--"],
+        env: {
+          CLAUDE_CONFIG_DIR: dir("claude-wrapper"),
         },
       },
       "claude-personal": {
@@ -1008,6 +1058,14 @@ export default function contribute(server) {
           CODEX_HOME: dir("codex-work"),
           OPENAI_API_KEY: "secret-openai-work",
           MY_SECRET: "secret-codex-custom",
+        },
+      },
+      "codex-wrapper": {
+        extends: "codex",
+        label: "Codex (wrapper)",
+        command: ["/opt/homebrew/bin/teamcodex", "run", "--"],
+        env: {
+          CODEX_HOME: dir("codex-wrapper"),
         },
       },
     },
@@ -1086,11 +1144,12 @@ export default function contribute(server) {
       expect(env).not.toHaveProperty("ANTHROPIC_AUTH_TOKEN");
       expect(env).not.toHaveProperty("CLAUDE_CODE_OAUTH_TOKEN");
       expect(env).not.toHaveProperty("OPENAI_API_KEY");
+      expect(env).not.toHaveProperty("GITHUB_TOKEN");
       expect(env).not.toHaveProperty("MY_SECRET");
     }
     const serializedLog = JSON.stringify(recorded);
     expect(serializedLog).not.toContain("secret-");
-    expect(serializedLog).not.toContain("shell-anthropic-secret");
+    expect(serializedLog).not.toContain("shell-github-secret");
     expect(serializedLog).not.toContain("shell-openai-secret");
 
     await client.patchDaemonConfig({ providers: { "claude-work": { enabled: false } } });
@@ -1184,6 +1243,248 @@ test("#3589: an empty default store and disabled built-in provider do not hide c
     );
     expect(reports.every((x) => x.report.status === "available")).toBe(true);
   } finally {
+    await client.close();
+    await daemon.close();
+    await rm(root, { recursive: true, force: true });
+  }
+}, 60_000);
+
+test("live Claude and Codex rate-limit observations push status.usage_report_changed without polling", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "paseo-live-usage-push-"));
+  const workspaceDir = path.join(root, "workspace");
+  await mkdir(workspaceDir, { recursive: true });
+  const pluginDir = path.join(root, "live-usage-fixture");
+  await mkdir(pluginDir, { recursive: true });
+  await writeFile(
+    path.join(pluginDir, "paseo-plugin.json"),
+    JSON.stringify({ id: "live-usage-fixture", requirements: { paseo: ">=0.18.0" } }),
+  );
+  const fetchCountFile = path.join(root, "fetch-counts.json");
+  await writeFile(fetchCountFile, JSON.stringify({ claude: 0, codex: 0 }));
+  await writeFile(
+    path.join(pluginDir, "index.server.ts"),
+    `
+import { readFileSync, writeFileSync } from "node:fs";
+import { z } from "zod";
+const countFile = ${JSON.stringify(fetchCountFile)};
+function bump(source) {
+  const counts = JSON.parse(readFileSync(countFile, "utf8"));
+  counts[source] = (counts[source] ?? 0) + 1;
+  writeFileSync(countFile, JSON.stringify(counts));
+  return counts[source];
+}
+export default function contribute(server) {
+  server.registerUsageSource({
+    id: "claude",
+    label: "Claude",
+    input: z.object({}),
+    discover: async (scope) => {
+      if (scope.kind === "session" && scope.provider !== "claude") return [];
+      if (scope.kind === "session" && scope.env.HOME === "/missing-claude") return [];
+      return [{ key: "acct", input: {} }];
+    },
+    fetch: async () => {
+      bump("claude");
+      return {
+        status: "available",
+        windows: [
+          { id: "five_hour", label: "Session", shortLabel: "5h", summary: true, usedPct: 12, remainingPct: 88, tone: "ok" },
+          { id: "weekly", label: "Weekly", shortLabel: "wk", summary: true, usedPct: 24, remainingPct: 76, tone: "ok" },
+        ],
+      };
+    },
+  });
+  server.registerUsageSource({
+    id: "codex",
+    label: "Codex",
+    input: z.object({}),
+    discover: async (scope) => {
+      if (scope.kind === "session" && scope.provider !== "codex") return [];
+      return [{ key: "acct", input: {} }];
+    },
+    fetch: async () => {
+      bump("codex");
+      return {
+        status: "available",
+        planLabel: "plus",
+        windows: [
+          { id: "five_hour", label: "5-hour", shortLabel: "5h", summary: true, usedPct: 8, remainingPct: 92, tone: "ok" },
+          { id: "weekly", label: "Weekly", shortLabel: "wk", summary: true, usedPct: 19, remainingPct: 81, tone: "ok" },
+        ],
+        balances: [{ id: "credits", label: "Credits", remaining: 10, unit: "credits", tone: "ok" }],
+      };
+    },
+  });
+  return () => {};
+}
+`,
+  );
+
+  const emitters = new Map<string, (event: AgentStreamEvent) => void>();
+  function createObservableClient(
+    provider: "claude" | "codex",
+    homeByCwd: Record<string, string>,
+  ): AgentClient {
+    const base = createTestAgentClient(provider);
+    const wrap = (session: AgentSession, cwd: string): AgentSession => {
+      const listeners = new Set<AgentStreamEventHandler>();
+      const home = homeByCwd[cwd] ?? "/discovered";
+      const key = `${provider}:${home}`;
+      emitters.set(key, (event) => {
+        for (const listener of listeners) listener(event);
+      });
+      return new Proxy(session, {
+        get(target, prop, receiver) {
+          if (prop === "subscribe") {
+            return (handler: AgentStreamEventHandler) => {
+              listeners.add(handler);
+              const unsub = target.subscribe(handler);
+              return () => {
+                listeners.delete(handler);
+                unsub();
+              };
+            };
+          }
+          if (prop === "usageSession") {
+            return () => ({ provider, env: { HOME: home }, sessionKey: key });
+          }
+          const value = Reflect.get(target, prop, receiver);
+          return typeof value === "function" ? value.bind(target) : value;
+        },
+      });
+    };
+    return {
+      ...base,
+      createSession: async (config, launchContext) =>
+        wrap(await base.createSession(config, launchContext), config.cwd),
+      resumeSession: async (handle, overrides, launchContext) =>
+        wrap(
+          await base.resumeSession(handle, overrides, launchContext),
+          overrides?.cwd ?? workspaceDir,
+        ),
+      fetchCatalog: (options) => base.fetchCatalog(options),
+      isAvailable: () => base.isAvailable(),
+    };
+  }
+
+  const missingWorkspaceDir = path.join(root, "workspace-missing");
+  await mkdir(missingWorkspaceDir, { recursive: true });
+  const daemon = await createTestPaseoDaemon({
+    daemonVersion: "0.18.2",
+    pluginsEnabled: false,
+    builtinPlugins: new BuiltinPluginLoader(root, ["live-usage-fixture"]),
+    agentClients: {
+      claude: createObservableClient("claude", {
+        [workspaceDir]: "/discovered-claude",
+        [missingWorkspaceDir]: "/missing-claude",
+      }),
+      codex: createObservableClient("codex", { [workspaceDir]: "/discovered-codex" }),
+    },
+  });
+  const client = new DaemonClient({
+    url: `ws://127.0.0.1:${daemon.port}/ws`,
+    appVersion: "0.18.2",
+  });
+  const pushed: Array<{
+    id: string;
+    usedPct: number | null | undefined;
+    planLabel?: string;
+    credits?: number | null;
+  }> = [];
+  let feed: ReturnType<DaemonClient["observeEvents"]> | null = null;
+  try {
+    await client.connect();
+    expect(client.getLastServerInfoMessage()?.features?.usageReportUpdates).toBe(true);
+
+    feed = client.observeEvents(["status.usage_report_changed"]);
+    feed.subscribe({
+      snapshot: () => {},
+      update: (message) => {
+        if (message.type !== "status") return;
+        const parsed = UsageReportChangedStatusPayloadSchema.safeParse(message.payload);
+        if (!parsed.success) return;
+        const { report } = parsed.data;
+        const available = report.report.status === "available" ? report.report : null;
+        pushed.push({
+          id: report.id,
+          usedPct: available?.windows.find((w) => w.id === "five_hour")?.usedPct,
+          planLabel: available?.planLabel,
+          credits: available?.balances?.find((b) => b.id === "credits")?.remaining,
+        });
+      },
+    });
+    await feed.ready;
+
+    // Seed initial cached reports for both discovered accounts.
+    const initial = await client.listUsageReports();
+    expect(initial.reports.map((r) => r.id).sort()).toEqual(["claude:acct", "codex:acct"]);
+
+    // Create discovered Claude & Codex agents plus one Claude agent with no discovered account.
+    await client.createAgent({ provider: "claude", cwd: workspaceDir });
+    await client.createAgent({ provider: "codex", cwd: workspaceDir });
+    await client.createAgent({ provider: "claude", cwd: missingWorkspaceDir });
+
+    const claudeWindows = readClaudeRateLimitUsage({
+      status: "allowed_warning",
+      unifiedWindows: {
+        five_hour: { utilization: 0.73, resetsAt: 1795725600 },
+        seven_day: { utilization: 0.9, resetsAt: 1795917600 },
+      },
+    });
+    expect(claudeWindows).not.toBeNull();
+    emitters.get("claude:/discovered-claude")?.({
+      type: "usage_observed",
+      provider: "claude",
+      sourceId: CLAUDE_USAGE_SOURCE_ID,
+      windows: claudeWindows!,
+    });
+
+    const codexObserved = readCodexRateLimitUsage({
+      limitId: "codex",
+      planType: "pro",
+      primary: { usedPercent: 41, windowDurationMins: 300, resetsAt: 1795725600 },
+      secondary: { usedPercent: 62, windowDurationMins: 10080, resetsAt: 1795917600 },
+      credits: { balance: "19.5" },
+    });
+    expect(codexObserved).not.toBeNull();
+    emitters.get("codex:/discovered-codex")?.({
+      type: "usage_observed",
+      provider: "codex",
+      sourceId: CODEX_USAGE_SOURCE_ID,
+      windows: codexObserved!.windows,
+      balances: codexObserved!.balances,
+      planLabel: codexObserved!.planLabel,
+    });
+
+    // Observation from an agent with no discovered account is ignored cleanly.
+    emitters.get("claude:/missing-claude")?.({
+      type: "usage_observed",
+      provider: "claude",
+      sourceId: CLAUDE_USAGE_SOURCE_ID,
+      windows: claudeWindows!,
+    });
+
+    await expect
+      .poll(() => pushed)
+      .toEqual([
+        { id: "claude:acct", usedPct: 73, planLabel: undefined, credits: undefined },
+        { id: "codex:acct", usedPct: 41, planLabel: "pro", credits: 19.5 },
+      ]);
+
+    // Cached reports reflect the pushed live observations with zero additional vendor fetches.
+    const after = await client.listUsageReports();
+    expect(after.reports.map((r) => r.id).sort()).toEqual(["claude:acct", "codex:acct"]);
+    const claudeAfter = after.reports.find((r) => r.id === "claude:acct");
+    const codexAfter = after.reports.find((r) => r.id === "codex:acct");
+    expect(
+      claudeAfter?.report.status === "available" ? claudeAfter.report.windows[0]?.usedPct : null,
+    ).toBe(73);
+    expect(
+      codexAfter?.report.status === "available" ? codexAfter.report.windows[0]?.usedPct : null,
+    ).toBe(41);
+    expect(JSON.parse(await readFile(fetchCountFile, "utf8"))).toEqual({ claude: 1, codex: 1 });
+  } finally {
+    await feed?.release().catch(() => undefined);
     await client.close();
     await daemon.close();
     await rm(root, { recursive: true, force: true });

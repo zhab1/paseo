@@ -1,9 +1,9 @@
 import type { AgentTimelineItem, ToolCallTimelineItem } from "./agent-sdk-types.js";
-import type { AgentMessage } from "@getpaseo/protocol/agent-message";
 import type { AgentAttachment } from "@getpaseo/protocol/messages";
 import type { AgentTimelineRow } from "./agent-timeline-store-types.js";
 import { isLikelyExternalToolName } from "@getpaseo/protocol/tool-name-normalization";
-import { buildAgentMessageDisplay } from "@getpaseo/protocol/paseo-tool-presentation/index";
+import { legacyAgentNotificationToolCall } from "@getpaseo/protocol/paseo-tool-presentation/index";
+import { isTimelineTurnTrigger } from "@getpaseo/protocol/timeline-turn";
 import { buildToolCallDisplayModel } from "@getpaseo/protocol/tool-call-display";
 import { projectTimelineRows, selectItemsByProjectedLimit } from "./timeline-projection.js";
 
@@ -127,14 +127,8 @@ function formatToolCallEntry(
   return activityEntry(summary ? `[${displayName}] ${summary}` : `[${displayName}]`);
 }
 
-function appendAgentMessageEntries(entries: ActivityEntry[], message: AgentMessage) {
-  const display = buildAgentMessageDisplay(message);
-  entries.push(
-    activityEntry(
-      display.summary ? `[${display.displayName}] ${display.summary}` : `[${display.displayName}]`,
-    ),
-  );
-  const body = message.text.trim();
+function appendBody(entries: ActivityEntry[], text: string | undefined) {
+  const body = text?.trim();
   if (body) entries.push(activityEntry(body));
 }
 
@@ -143,14 +137,19 @@ function appendToolCallEntries(
   item: ToolCallTimelineItem,
   options?: ActivityCuratorOptions,
 ): void {
-  if (item.agentMessage) {
-    appendAgentMessageEntries(entries, item.agentMessage);
+  if (item.agentMessage?.event === "message") {
+    const sender = item.agentMessage.sender;
+    entries.push(activityEntry(`[Message received] ${sender.title ?? sender.id}`));
+    appendBody(entries, item.agentMessage.text);
     return;
   }
-  entries.push(formatToolCallEntry(item, options));
-  if (item.detail.type === "sub_agent" && item.detail.log?.trim()) {
-    entries.push(activityEntry(item.detail.log.trim()));
-  }
+  const legacy = item.agentMessage ? legacyAgentNotificationToolCall(item.agentMessage) : null;
+  const call = legacy ? { ...item, ...legacy } : item;
+  entries.push(formatToolCallEntry(call, options));
+  if (call.detail.type === "sub_agent") appendBody(entries, call.detail.log);
+  // A prompt the daemon delivered is read in full, like a person's prompt.
+  if (isTimelineTurnTrigger(call) && call.detail.type === "plain_text")
+    appendBody(entries, call.detail.text);
 }
 
 function curateProjectedActivityEntries(
