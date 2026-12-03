@@ -258,7 +258,7 @@ describe("archiveByScope", () => {
     },
   );
 
-  test("workspace scope archives the record and removes the directory on last reference", async () => {
+  test("workspace scope archives the record and preserves the directory on last reference", async () => {
     const { tempDir, repoDir } = createGitRepo();
     const paseoHome = path.join(tempDir, ".paseo");
     const worktree = await createPaseoOwnedWorktree(repoDir, paseoHome, "last-ref-workspace");
@@ -283,12 +283,12 @@ describe("archiveByScope", () => {
 
     assertArchiveResult(result, {
       archivedWorkspaceIds: [workspaceId],
-      removedDirectory: true,
+      removedDirectory: false,
     });
-    expect(existsSync(worktree.worktreePath)).toBe(false);
+    expect(existsSync(worktree.worktreePath)).toBe(true);
   });
 
-  test("workspace scope archives the record but leaves a plugin-placed directory whose marker is gone", async () => {
+  test("worktree scope archives the record but leaves a plugin-placed directory whose marker is gone", async () => {
     const { tempDir, repoDir } = createGitRepo();
     const paseoHome = path.join(tempDir, ".paseo");
     const worktree = await createWorktree({
@@ -316,7 +316,7 @@ describe("archiveByScope", () => {
       },
     );
     const result = await archiveByScope(dependencies, {
-      scope: { kind: "workspace", workspaceId },
+      scope: { kind: "worktree", targetPath: worktree.worktreePath },
       requestId: "req-unproven-workspace",
     });
 
@@ -363,7 +363,7 @@ describe("archiveByScope", () => {
     expect(existsSync(worktreePath)).toBe(false);
   });
 
-  test("workspace scope deletes a plugin-placed directory on registry proof even with the marker gone", async () => {
+  test("worktree scope deletes a plugin-placed directory on registry proof even with the marker gone", async () => {
     const { tempDir, repoDir } = createGitRepo();
     const paseoHome = path.join(tempDir, ".paseo");
     const worktree = await createWorktree({
@@ -394,7 +394,10 @@ describe("archiveByScope", () => {
           },
         ],
       }),
-      { scope: { kind: "workspace", workspaceId }, requestId: "req-registry-proven-workspace" },
+      {
+        scope: { kind: "worktree", targetPath: worktree.worktreePath },
+        requestId: "req-registry-proven-workspace",
+      },
     );
 
     assertArchiveResult(result, { archivedWorkspaceIds: [workspaceId], removedDirectory: true });
@@ -402,7 +405,7 @@ describe("archiveByScope", () => {
     expect(existsSync(worktree.worktreePath)).toBe(false);
   });
 
-  test("workspace scope runs teardown while keeping a directory referenced by a sibling", async () => {
+  test("workspace scope skips teardown while keeping a directory referenced by a sibling", async () => {
     const { tempDir, repoDir } = createGitRepo();
     writeFileSync(
       path.join(repoDir, "paseo.json"),
@@ -443,7 +446,7 @@ describe("archiveByScope", () => {
       removedDirectory: false,
     });
     expect(existsSync(worktree.worktreePath)).toBe(true);
-    expect(readFileSync(path.join(repoDir, "shared-teardown.log"), "utf8")).toBe("ok");
+    expect(existsSync(path.join(repoDir, "shared-teardown.log"))).toBe(false);
   });
 
   test("workspace scope skips teardown while repository automation is blocked", async () => {
@@ -548,7 +551,7 @@ describe("archiveByScope", () => {
       };
     }
 
-    test("workspace scope skips teardown when the workspace record carries untrustedSource", async () => {
+    test("worktree scope skips teardown when the workspace record carries untrustedSource", async () => {
       const fixture = await createTeardownWorktree("untrusted-record");
       const workspaceId = "ws-untrusted-record";
       const deps = createArchiveDeps({
@@ -559,7 +562,7 @@ describe("archiveByScope", () => {
       });
 
       const result = await archiveByScope(deps, {
-        scope: { kind: "workspace", workspaceId },
+        scope: { kind: "worktree", targetPath: fixture.worktreePath },
         requestId: "req-untrusted-record",
       });
 
@@ -569,7 +572,7 @@ describe("archiveByScope", () => {
       expect(existsSync(fixture.marker)).toBe(false);
     });
 
-    test("workspace scope runs teardown for a fresh worktree reusing the path of an archived unapproved checkout", async () => {
+    test("worktree scope runs teardown for a fresh worktree reusing the path of an archived unapproved checkout", async () => {
       const fixture = await createTeardownWorktree("reused-slug");
       const workspaceId = "ws-fresh-reused-slug";
       const deps = createArchiveDeps({
@@ -580,7 +583,7 @@ describe("archiveByScope", () => {
       deps.isCheckoutUntrusted = async () => true;
 
       const result = await archiveByScope(deps, {
-        scope: { kind: "workspace", workspaceId },
+        scope: { kind: "worktree", targetPath: fixture.worktreePath },
         requestId: "req-fresh-reused-slug",
       });
 
@@ -623,7 +626,7 @@ describe("archiveByScope", () => {
       ).toBeUndefined();
 
       const fresh = await archiveByScope(deps, {
-        scope: { kind: "workspace", workspaceId: freshWorkspaceId },
+        scope: { kind: "worktree", targetPath: fixture.worktreePath },
         requestId: "req-archive-fresh",
       });
       expect(fresh.archivedWorkspaceIds).toEqual([freshWorkspaceId]);
@@ -632,7 +635,7 @@ describe("archiveByScope", () => {
       expect(readFileSync(fixture.marker, "utf8")).toBe("ran");
     });
 
-    test("workspace scope skips teardown when retained checkout metadata carries untrustedSource", async () => {
+    test("worktree scope skips teardown when retained checkout metadata carries untrustedSource", async () => {
       const fixture = await createTeardownWorktree("retained-metadata");
       await setPaseoWorktreeUntrustedSource(fixture.worktreePath, sampleBlockedSource(88));
       const workspaceId = "ws-reopened-on-retained";
@@ -642,7 +645,7 @@ describe("archiveByScope", () => {
       });
 
       const result = await archiveByScope(deps, {
-        scope: { kind: "workspace", workspaceId },
+        scope: { kind: "worktree", targetPath: fixture.worktreePath },
         requestId: "req-retained-metadata",
       });
 
@@ -679,7 +682,7 @@ describe("archiveByScope", () => {
       );
 
       const second = await archiveByScope(deps, {
-        scope: { kind: "workspace", workspaceId: keptSiblingId },
+        scope: { kind: "worktree", targetPath: fixture.worktreePath },
         requestId: "req-pre-upgrade-second",
       });
       expect(second.removedDirectory).toBe(true);
@@ -794,7 +797,7 @@ describe("archiveByScope", () => {
         expect((await registry.get(ws2.workspaceId))?.untrustedSource).toBeUndefined();
 
         const finalArchive = await archiveByScope(deps, {
-          scope: { kind: "workspace", workspaceId: ws2.workspaceId },
+          scope: { kind: "worktree", targetPath: fixture.worktreePath },
           requestId: `req-${order}-ws2`,
         });
         expect(finalArchive.removedDirectory).toBe(true);
@@ -968,7 +971,7 @@ describe("archiveByScope", () => {
     expect(existsSync(worktree.worktreePath)).toBe(true);
   });
 
-  test("workspace scope runs teardown from the exact nested workspace before deleting its worktree", async () => {
+  test("worktree scope runs teardown from the exact nested workspace before deleting its worktree", async () => {
     const { tempDir, repoDir } = createGitRepo();
     const nestedRelative = path.join("packages", "app");
     const sourceNested = path.join(repoDir, nestedRelative);
@@ -1010,7 +1013,7 @@ describe("archiveByScope", () => {
         ],
       }),
       {
-        scope: { kind: "workspace", workspaceId },
+        scope: { kind: "worktree", targetPath: worktree.worktreePath },
         requestId: "req-nested-teardown",
       },
     );
@@ -1351,13 +1354,13 @@ describe("archiveByScope", () => {
 
     assertArchiveResult(result, {
       archivedWorkspaceIds: [targetWorkspaceId],
-      removedDirectory: true,
+      removedDirectory: false,
     });
     expect(result.archivedAgentIds).toContain(liveAgentId);
     expect(result.archivedAgentIds).toContain(targetStoredAgentId);
     expect(result.archivedAgentIds).not.toContain(otherStoredAgentId);
     expect(deps.archivedSnapshotIds).toEqual([targetStoredAgentId]);
-    expect(existsSync(worktree.worktreePath)).toBe(false);
+    expect(existsSync(worktree.worktreePath)).toBe(true);
   });
 
   test("archives the durable snapshot when an observed live agent closes before teardown", async () => {

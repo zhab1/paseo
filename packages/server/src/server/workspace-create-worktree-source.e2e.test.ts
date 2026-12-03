@@ -104,7 +104,9 @@ test("refresh restores an archived worktree and publishes selected-agent recover
   });
   await client.fetchWorkspaces({ subscribe: {} });
   await client.fetchAgents({ subscribe: {} });
-  expect((await client.archiveWorkspace(workspace.id)).error).toBeNull();
+  expect(
+    (await client.archivePaseoWorktree({ worktreePath: cwd, scope: "worktree" })).error,
+  ).toBeNull();
   expect(existsSync(cwd)).toBe(false);
   const archivedSibling = await client.fetchAgent({ agentId: sibling.id });
   expect(archivedSibling?.agent.archivedAt).toEqual(expect.any(String));
@@ -469,7 +471,9 @@ test("existing branch changes remain visible after archive and restore", async (
   const gitStatus = { cwd, isGit: true, baseRef: "main" };
   await client.checkoutRefresh(cwd);
   expect(updates).toContainEqual(expect.objectContaining(gitStatus));
-  expect((await client.archiveWorkspace(workspace.id)).error).toBeNull();
+  expect(
+    (await client.archivePaseoWorktree({ worktreePath: cwd, scope: "worktree" })).error,
+  ).toBeNull();
   expect(existsSync(cwd)).toBe(false);
   await client.checkoutRefresh(cwd);
   expect((await client.getCheckoutStatus(cwd)).isGit).toBe(false);
@@ -760,8 +764,10 @@ function createDivergentBases(repoDir: string): void {
   runGit(repoDir, "switch", "main");
 }
 
-async function archiveAndRestoreWorkspace({ client, workspace, cwd }: RestorableWorkspace) {
-  expect((await client.archiveWorkspace(workspace.id)).error).toBeNull();
+async function archiveAndRestoreWorkspace({ client, cwd }: RestorableWorkspace) {
+  expect(
+    (await client.archivePaseoWorktree({ worktreePath: cwd, scope: "worktree" })).error,
+  ).toBeNull();
   expect(existsSync(cwd)).toBe(false);
   expect(await client.inspectWorkspaceRecovery(workspace.id)).toMatchObject({ action: "restore" });
   await client.restoreWorkspace(workspace.id);

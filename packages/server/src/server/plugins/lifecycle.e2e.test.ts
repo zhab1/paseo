@@ -762,7 +762,7 @@ export default function contribute(server) {
       })
       .toContain(`script:script:${workspaceId}:terminal`);
 
-    await client.archiveWorkspace(workspaceId);
+    await client.archivePaseoWorktree({ worktreePath: worktree, scope: "worktree" });
     await expect
       .poll(() => readFile(path.join(root, "teardown.txt"), "utf8").catch(() => ""), {
         timeout: 30_000,
@@ -1500,7 +1500,7 @@ test.each([false, true])(
       expect((await client.fetchWorkspaces()).entries.map((workspace) => workspace.id)).toContain(
         created.workspace!.id,
       );
-      await client.archiveWorkspace(created.workspace!.id);
+      await client.archivePaseoWorktree({ worktreePath: cwd, scope: "worktree" });
       await expect(stat(cwd)).rejects.toMatchObject({ code: "ENOENT" });
       const hookRecordsBeforeRestore = await readFile(orderFile, "utf8");
       await client.close();
@@ -1714,7 +1714,7 @@ test("the placement example creates a sibling worktree, opens its first agent th
       .filter((entry) => entry.message.startsWith('{"hook":"provider.open"'))
       .map((entry) => JSON.parse(entry.message));
     expect(opened.map((entry) => entry.config.cwd)).toContain(cwd);
-    await client.archiveWorkspace(created.workspace!.id);
+    await client.archivePaseoWorktree({ worktreePath: cwd, scope: "worktree" });
     await expect(stat(cwd)).rejects.toMatchObject({ code: "ENOENT" });
   } finally {
     await client.close();
