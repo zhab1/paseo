@@ -2833,9 +2833,9 @@ describe("create_agent MCP tool", () => {
 
       expect(archived.structuredContent).toMatchObject({
         workspaceId: "ws-mcp-blocked",
-        removedDirectory: true,
+        removedDirectory: false,
       });
-      await expect(access(worktreePath)).rejects.toThrow();
+      await expect(access(worktreePath)).resolves.toBeUndefined();
       await expect(access(markerPath)).rejects.toThrow();
     } finally {
       await removeTempDir(tempDir);

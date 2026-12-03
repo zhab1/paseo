@@ -357,7 +357,10 @@ test("a managed workspace restores its changed base after archival removes the c
     workspaceId: workspace.id,
     baseRef: "refs/heads/release",
   });
-  await createLocalWorkspace(workspace.workspaceDirectory, "Joined after changing base");
+  const joinedId = await createLocalWorkspace(
+    workspace.workspaceDirectory,
+    "Joined after changing base",
+  );
   expect((await ctx.client.archiveWorkspace(workspace.id)).error).toBe(null);
   expect(existsSync(workspace.workspaceDirectory)).toBe(true);
   expect(

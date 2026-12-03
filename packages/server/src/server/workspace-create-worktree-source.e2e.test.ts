@@ -764,7 +764,7 @@ function createDivergentBases(repoDir: string): void {
   runGit(repoDir, "switch", "main");
 }
 
-async function archiveAndRestoreWorkspace({ client, cwd }: RestorableWorkspace) {
+async function archiveAndRestoreWorkspace({ client, workspace, cwd }: RestorableWorkspace) {
   expect(
     (await client.archivePaseoWorktree({ worktreePath: cwd, scope: "worktree" })).error,
   ).toBeNull();
