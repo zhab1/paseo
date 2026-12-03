@@ -218,6 +218,7 @@ export class CreateAgentLifecycleDispatch {
       {
         scope: { kind: "workspace", workspaceId: createdWorktree.workspace.workspaceId },
         requestId: randomUUID(),
+        rollbackCreatedCheckout: options.agentId === null,
       },
     );
 

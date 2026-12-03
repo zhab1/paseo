@@ -26,9 +26,7 @@ import {
 // Model B archive is scoped to a single workspace RECORD (by workspaceId), not
 // to a directory on disk. A directory can back multiple workspaces, so archiving
 // one must never tear down a sibling's agents/terminals, and must never delete a
-// directory another workspace still references. On-disk worktree removal is
-// derived from scope + last-reference + Paseo ownership; there is no caller-
-// supplied disk flag.
+// directory another workspace still references. Only a worktree-scoped archive removes an owned checkout.
 
 let ctx: DaemonTestContext;
 const tempRoots: string[] = [];
@@ -365,7 +363,14 @@ test("a managed workspace restores its changed base after archival removes the c
   );
   expect((await ctx.client.archiveWorkspace(workspace.id)).error).toBe(null);
   expect(existsSync(workspace.workspaceDirectory)).toBe(true);
-  expect((await ctx.client.archiveWorkspace(joinedId)).error).toBe(null);
+  expect(
+    (
+      await ctx.client.archivePaseoWorktree({
+        scope: "worktree",
+        worktreePath: workspace.workspaceDirectory,
+      })
+    ).error,
+  ).toBe(null);
   expect(existsSync(workspace.workspaceDirectory)).toBe(false);
   await ctx.client.restoreWorkspace(joinedId);
   expect((await readPaseoWorktreeMetadata(workspace.workspaceDirectory))?.baseRef).toBe(
@@ -382,7 +387,14 @@ test("an archived workspace keeps its base when a later workspace reuses its pat
   const source = { kind: "worktree", cwd: repo, worktreeSlug: "reused-path", baseBranch: "main" };
   const first = (await ctx.client.createWorkspace({ source })).workspace;
   if (!first) throw new Error("Failed to create first workspace");
-  expect((await ctx.client.archiveWorkspace(first.id)).error).toBe(null);
+  expect(
+    (
+      await ctx.client.archivePaseoWorktree({
+        scope: "worktree",
+        worktreePath: first.workspaceDirectory,
+      })
+    ).error,
+  ).toBe(null);
   expect(existsSync(first.workspaceDirectory)).toBe(false);
   const second = (await ctx.client.createWorkspace({ source })).workspace;
   if (!second) throw new Error("Failed to create second workspace");
@@ -391,7 +403,14 @@ test("an archived workspace keeps its base when a later workspace reuses its pat
     workspaceId: second.id,
     baseRef: "refs/heads/release",
   });
-  expect((await ctx.client.archiveWorkspace(second.id)).error).toBe(null);
+  expect(
+    (
+      await ctx.client.archivePaseoWorktree({
+        scope: "worktree",
+        worktreePath: second.workspaceDirectory,
+      })
+    ).error,
+  ).toBe(null);
   await ctx.client.restoreWorkspace(first.id);
   expect((await readPaseoWorktreeMetadata(first.workspaceDirectory))?.baseRef).toBe(
     "refs/heads/main",
@@ -399,7 +418,7 @@ test("an archived workspace keeps its base when a later workspace reuses its pat
 });
 
 test.each(["worktree", "workspace"] as const)(
-  "%s archive immediately removes the deleted worktree from a warm CLI listing",
+  "%s archive immediately reflects the surviving checkouts in a warm CLI listing",
   async (command) => {
     const repoDir = createGitRepo();
     const created = await ctx.client.createWorkspace({
@@ -423,6 +442,11 @@ test.each(["worktree", "workspace"] as const)(
       [command, "archive", command === "worktree" ? name : workspace.id, "--json"],
       repoDir,
     );
+    if (command === "workspace") {
+      expect(existsSync(worktreePath)).toBe(true);
+      expect(JSON.parse(await runCli(["worktree", "ls", "--json"], repoDir))).toEqual(before);
+      return;
+    }
     expect(existsSync(worktreePath)).toBe(false);
     expect(
       execFileSync("git", ["worktree", "list", "--porcelain"], { cwd: repoDir }).toString(),
@@ -470,7 +494,7 @@ test("archiving an unregistered worktree in a bare repo clears the main checkout
   expect(after).toEqual([]);
 }, 60000);
 
-test("archiving the last reference to a worktree removes it from disk regardless of the disk flag", async () => {
+test("only worktree-scoped archive removes the last checkout", async () => {
   const repoDir = createGitRepo();
 
   const keepResult = await ctx.client.createWorkspace({
@@ -483,7 +507,7 @@ test("archiving the last reference to a worktree removes it from disk regardless
   const keepDir = keepWorkspace.workspaceDirectory;
   expect(existsSync(keepDir)).toBe(true);
 
-  // Last reference, deleteWorktreeFromDisk omitted (defaults ignored) → dir removed.
+  // The default workspace scope retains the last checkout.
   const keepArchive = await ctx.client.archivePaseoWorktree({ worktreePath: keepDir });
   expect(keepArchive.success).toBe(true);
   await expect
@@ -492,7 +516,7 @@ test("archiving the last reference to a worktree removes it from disk regardless
       interval: 100,
     })
     .toBe(false);
-  await expect.poll(() => existsSync(keepDir), { timeout: 10000, interval: 100 }).toBe(false);
+  expect(existsSync(keepDir)).toBe(true);
 
   const deleteResult = await ctx.client.createWorkspace({
     source: {
@@ -511,7 +535,10 @@ test("archiving the last reference to a worktree removes it from disk regardless
 
   // Last reference on a fresh worktree still removes the directory without any
   // caller-supplied disk-deletion flag.
-  const deleteArchive = await ctx.client.archivePaseoWorktree({ worktreePath: deleteDir });
+  const deleteArchive = await ctx.client.archivePaseoWorktree({
+    worktreePath: deleteDir,
+    scope: "worktree",
+  });
   expect(deleteArchive.success).toBe(true);
   await expect
     .poll(async () => (await activeWorkspaceIds()).has(deleteWorkspace.id), {
@@ -569,7 +596,7 @@ test.skipIf(process.platform === "win32")(
         retryError: null,
       });
       expect((await activeWorkspaceIds()).has(workspace.id)).toBe(false);
-      expect(existsSync(workspace.workspaceDirectory)).toBe(false);
+      expect(existsSync(workspace.workspaceDirectory)).toBe(true);
     } finally {
       writeFileSync(stopSetupPath, "stop\n");
     }
@@ -617,7 +644,7 @@ test.skipIf(process.platform === "win32")(
     });
 
     try {
-      const archive = await ctx.client.archiveWorkspace(workspaceId);
+      const archive = await ctx.client.archivePaseoWorktree({ scope: "worktree", worktreePath });
 
       expect({
         error: archive.error,
@@ -643,7 +670,7 @@ test.skipIf(process.platform === "win32")(
       teardown: `node -e "process.stdout.write('x'.repeat(2 * 1024 * 1024))"`,
     });
 
-    const archive = await ctx.client.archiveWorkspace(workspaceId);
+    const archive = await ctx.client.archivePaseoWorktree({ scope: "worktree", worktreePath });
 
     expect({
       error: archive.error,
@@ -662,7 +689,7 @@ test.skipIf(process.platform === "win32")(
       teardownTimeoutMs: 2000,
     });
 
-    const archive = await ctx.client.archiveWorkspace(workspaceId);
+    const archive = await ctx.client.archivePaseoWorktree({ scope: "worktree", worktreePath });
 
     expect({
       error: archive.error,
@@ -683,7 +710,7 @@ test.skipIf(process.platform === "win32")(
     });
 
     try {
-      const archive = await ctx.client.archiveWorkspace(workspaceId);
+      const archive = await ctx.client.archivePaseoWorktree({ scope: "worktree", worktreePath });
 
       expect({
         error: archive.error,
@@ -701,7 +728,7 @@ test.skipIf(process.platform === "win32")(
 );
 
 test.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
-  "repeating archive removes a residual worktree for an already-archived workspace",
+  "repeating archive preserves the retained worktree for an already-archived workspace",
   async () => {
     const repoDir = createGitRepo();
     const result = await ctx.client.createWorkspace({
@@ -734,7 +761,7 @@ test.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
     const retry = await ctx.client.archiveWorkspace(workspace.id);
 
     expect(retry.error).toBeNull();
-    expect(existsSync(directory)).toBe(false);
+    expect(existsSync(directory)).toBe(true);
   },
   60000,
 );

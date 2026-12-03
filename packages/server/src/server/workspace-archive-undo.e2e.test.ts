@@ -1,14 +1,7 @@
+import { pauseWorkspaceArchive } from "./test-utils/pause-workspace-archive.js";
 import { DaemonClient } from "./test-utils/daemon-client.js";
 import { execFileSync } from "node:child_process";
-import {
-  existsSync,
-  mkdtempSync,
-  readFileSync,
-  rmSync,
-  writeFileSync,
-  renameSync,
-  mkdirSync,
-} from "node:fs";
+import { existsSync, mkdtempSync, rmSync, writeFileSync, renameSync, mkdirSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
@@ -16,8 +9,7 @@ import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { getFullAccessConfig } from "./daemon-e2e/agent-configs.js";
 import { createDaemonTestContext, type DaemonTestContext } from "./test-utils/index.js";
 
-// Undo of a workspace archive, end to end through a real daemon. The archive is parked inside a
-// worktree teardown command that waits on a file, so the undo lands at a known point.
+// Undo of a workspace archive through the daemon, including in-flight cancellation.
 
 let ctx: DaemonTestContext;
 const tempRoots: string[] = [];
@@ -33,38 +25,19 @@ afterEach(async () => {
   }
 });
 
-interface GatedRepo {
-  repoDir: string;
-  teardownStartedPath: string;
-  releaseTeardown: () => void;
-}
-
 function git(repoDir: string, args: string[]): void {
   execFileSync("git", args, { cwd: repoDir, stdio: "pipe" });
 }
 
-/** A repo whose worktree teardown parks until released. */
-function createRepoWithGatedTeardown(): GatedRepo {
+function createRepo() {
   const tempRoot = mkdtempSync(path.join(tmpdir(), "workspace-archive-undo-"));
   tempRoots.push(tempRoot);
   const repoDir = path.join(tempRoot, "repo");
-  const teardownStartedPath = path.join(tempRoot, "teardown-started");
-  const releasePath = path.join(tempRoot, "release-teardown");
   execFileSync("git", ["init", "-b", "main", repoDir], { stdio: "pipe" });
   git(repoDir, ["config", "user.email", "test@getpaseo.local"]);
   git(repoDir, ["config", "user.name", "Paseo Test"]);
-  const teardown = `node -e "const fs=require('fs');fs.writeFileSync('${teardownStartedPath}','started');const timer=setInterval(()=>{if(fs.existsSync('${releasePath}'))clearInterval(timer)},20)"`;
-  writeFileSync(
-    path.join(repoDir, "paseo.json"),
-    JSON.stringify({ worktree: { teardown: [teardown] } }),
-  );
-  git(repoDir, ["add", "paseo.json"]);
-  git(repoDir, ["-c", "commit.gpgsign=false", "commit", "-m", "gated teardown"]);
-  return {
-    repoDir,
-    teardownStartedPath,
-    releaseTeardown: () => writeFileSync(releasePath, "release\n"),
-  };
+  git(repoDir, ["-c", "commit.gpgsign=false", "commit", "--allow-empty", "-m", "initial"]);
+  return { repoDir };
 }
 
 async function createWorktreeWorkspaceWithAgent(repoDir: string, slug: string) {
@@ -97,19 +70,21 @@ async function isAgentArchived(agentId: string): Promise<boolean> {
 }
 
 test.skipIf(process.platform === "win32")(
-  "an undo while teardown runs cancels the archive before the worktree is deleted",
+  "an undo during archive cancels the operation and restores the workspace",
   async () => {
-    const repo = createRepoWithGatedTeardown();
+    const repo = createRepo();
     const { workspaceId, directory, agentId } = await createWorktreeWorkspaceWithAgent(
       repo.repoDir,
       "undo-during-teardown",
     );
 
+    const gate = pauseWorkspaceArchive();
     try {
       const archive = ctx.client.archiveWorkspace(workspaceId);
-      await expect.poll(() => existsSync(repo.teardownStartedPath), { timeout: 15000 }).toBe(true);
+      await gate.started;
       const undo = ctx.client.undoWorkspaceArchive(workspaceId);
-      repo.releaseTeardown();
+      await gate.waitForUndo();
+      gate.release();
 
       const [archiveResponse] = await Promise.all([archive, undo]);
 
@@ -127,14 +102,14 @@ test.skipIf(process.platform === "win32")(
         agentArchived: false,
       });
     } finally {
-      repo.releaseTeardown();
+      gate.release();
     }
   },
   60000,
 );
 
 test.skipIf(process.platform === "win32")(
-  "an undo during a teardown that never exits returns once the deadline stops it",
+  "an undo reopens the checkout without starting a hanging teardown",
   async () => {
     const tempRoot = mkdtempSync(path.join(tmpdir(), "workspace-archive-undo-hang-"));
     tempRoots.push(tempRoot);
@@ -158,35 +133,20 @@ test.skipIf(process.platform === "win32")(
       repoDir,
       "undo-during-hanging-teardown",
     );
-    try {
-      const archive = ctx.client.archiveWorkspace(workspaceId);
-      await expect.poll(() => existsSync(pidFile), { timeout: 15000 }).toBe(true);
-      await Promise.all([archive, ctx.client.undoWorkspaceArchive(workspaceId)]);
-
-      expect({
-        workspaceActive: await isWorkspaceActive(workspaceId),
-        directoryExists: existsSync(directory),
-        agentArchived: await isAgentArchived(agentId),
-      }).toEqual({ workspaceActive: true, directoryExists: true, agentArchived: false });
-    } finally {
-      if (existsSync(pidFile)) {
-        const sleepPid = Number(readFileSync(pidFile, "utf8").trim());
-        try {
-          process.kill(sleepPid, "SIGKILL");
-        } catch {
-          // Already stopped by the teardown deadline.
-        }
-      }
-    }
+    await ctx.client.archiveWorkspace(workspaceId);
+    await ctx.client.undoWorkspaceArchive(workspaceId);
+    expect(existsSync(pidFile)).toBe(false);
+    expect(await isWorkspaceActive(workspaceId)).toBe(true);
+    expect(existsSync(directory)).toBe(true);
+    expect(await isAgentArchived(agentId)).toBe(false);
   },
   30000,
 );
 
 test.skipIf(process.platform === "win32")(
-  "an undo after the archive finished recreates the worktree and its agents",
+  "an undo after the archive finished reopens the worktree and its agents",
   async () => {
-    const repo = createRepoWithGatedTeardown();
-    repo.releaseTeardown();
+    const repo = createRepo();
     const { workspaceId, directory, agentId } = await createWorktreeWorkspaceWithAgent(
       repo.repoDir,
       "undo-after-archive",
@@ -194,7 +154,7 @@ test.skipIf(process.platform === "win32")(
 
     const archived = await ctx.client.archiveWorkspace(workspaceId);
     expect(archived.error).toBeNull();
-    expect(existsSync(directory)).toBe(false);
+    expect(existsSync(directory)).toBe(true);
     expect(await isAgentArchived(agentId)).toBe(true);
 
     await ctx.client.undoWorkspaceArchive(workspaceId);
@@ -216,8 +176,7 @@ test.skipIf(process.platform === "win32").each([
 ] as const)(
   "%s checkout survives archive and %s",
   async (checkout, action) => {
-    const repo = createRepoWithGatedTeardown();
-    repo.releaseTeardown();
+    const repo = createRepo();
     const { workspaceId, directory } = await createWorktreeWorkspaceWithAgent(
       repo.repoDir,
       `keep-${checkout}-${action}`,
@@ -231,7 +190,7 @@ test.skipIf(process.platform === "win32").each([
     const commit = readHead(["rev-parse", "HEAD"]);
     const branch = readHead(["rev-parse", "--abbrev-ref", "HEAD"]);
     expect((await ctx.client.archiveWorkspace(workspaceId)).error).toBeNull();
-    expect(existsSync(directory)).toBe(false);
+    expect(existsSync(directory)).toBe(true);
     git(repo.repoDir, ["reflog", "expire", "--expire=now", "--all"]);
     git(repo.repoDir, ["gc", "--prune=now"]);
     if (action === "undo") await ctx.client.undoWorkspaceArchive(workspaceId);
@@ -245,18 +204,20 @@ test.skipIf(process.platform === "win32").each([
 test.skipIf(process.platform === "win32")(
   "archive, undo, archive leaves the workspace archived",
   async () => {
-    const repo = createRepoWithGatedTeardown();
+    const repo = createRepo();
     const { workspaceId, directory, agentId } = await createWorktreeWorkspaceWithAgent(
       repo.repoDir,
       "archive-undo-archive",
     );
 
+    const gate = pauseWorkspaceArchive();
     try {
       const first = ctx.client.archiveWorkspace(workspaceId);
-      await expect.poll(() => existsSync(repo.teardownStartedPath), { timeout: 15000 }).toBe(true);
+      await gate.started;
       const undo = ctx.client.undoWorkspaceArchive(workspaceId);
       const second = ctx.client.archiveWorkspace(workspaceId);
-      repo.releaseTeardown();
+      await gate.waitForUndo();
+      gate.release();
 
       const [firstResponse, , secondResponse] = await Promise.all([first, undo, second]);
 
@@ -272,11 +233,11 @@ test.skipIf(process.platform === "win32")(
         secondError: null,
         secondCanceled: false,
         workspaceActive: false,
-        directoryExists: false,
+        directoryExists: true,
         agentArchived: true,
       });
     } finally {
-      repo.releaseTeardown();
+      gate.release();
     }
   },
   60000,
@@ -285,8 +246,7 @@ test.skipIf(process.platform === "win32")(
 test.skipIf(process.platform === "win32")(
   "an undo sent right behind its archive leaves the workspace active",
   async () => {
-    const repo = createRepoWithGatedTeardown();
-    repo.releaseTeardown();
+    const repo = createRepo();
     const { workspaceId, directory, agentId } = await createWorktreeWorkspaceWithAgent(
       repo.repoDir,
       "archive-then-undo-same-tick",
@@ -315,8 +275,7 @@ test.skipIf(process.platform === "win32")(
 test.skipIf(process.platform === "win32")(
   "the undo response arrives after the client has seen its agents restored",
   async () => {
-    const repo = createRepoWithGatedTeardown();
-    repo.releaseTeardown();
+    const repo = createRepo();
     const { workspaceId, agentId } = await createWorktreeWorkspaceWithAgent(
       repo.repoDir,
       "undo-update-order",
@@ -350,8 +309,7 @@ test.skipIf(process.platform === "win32")(
 );
 
 test("an undo on a workspace that was never archived leaves it as it was", async () => {
-  const repo = createRepoWithGatedTeardown();
-  repo.releaseTeardown();
+  const repo = createRepo();
   const { workspaceId, directory, agentId } = await createWorktreeWorkspaceWithAgent(
     repo.repoDir,
     "undo-without-archive",
@@ -448,13 +406,13 @@ test.each(["restore", "undo", "reopen", "refresh", "legacy"] as const)(
 test.skipIf(process.platform === "win32")(
   "a failed worktree restore leaves every agent archived until retry succeeds",
   async () => {
-    const repo = createRepoWithGatedTeardown();
-    repo.releaseTeardown();
-    const { workspaceId, agentId } = await createWorktreeWorkspaceWithAgent(
+    const repo = createRepo();
+    const { workspaceId, directory, agentId } = await createWorktreeWorkspaceWithAgent(
       repo.repoDir,
       "restore-retry",
     );
     await ctx.client.archiveWorkspace(workspaceId);
+    git(repo.repoDir, ["worktree", "remove", "--force", directory]);
     const displaced = repo.repoDir + "-unavailable";
     renameSync(repo.repoDir, displaced);
     try {
@@ -570,7 +528,7 @@ test("restoring an archived workspace and project delivers all agent upserts bef
 test.skipIf(process.platform === "win32")(
   "undoing an in-flight archive restores only workspace-archived agents before publishing workspace upsert",
   async () => {
-    const repo = createRepoWithGatedTeardown();
+    const repo = createRepo();
     const { workspaceId, directory, agentId } = await createWorktreeWorkspaceWithAgent(
       repo.repoDir,
       "undo-restoring-stamp",
@@ -610,12 +568,13 @@ test.skipIf(process.platform === "win32")(
         events.push(`workspace:upsert:${p.workspace.id}`);
       }
     });
+    const gate = pauseWorkspaceArchive();
     let archivePromise: Promise<unknown> | null = null;
     try {
       await observer.fetchAgents({ subscribe: {} });
       await observer.fetchWorkspaces({ subscribe: {} });
       archivePromise = ctx.client.archiveWorkspace(workspaceId);
-      await expect.poll(() => existsSync(repo.teardownStartedPath), { timeout: 15000 }).toBe(true);
+      await gate.started;
 
       const agentSnapshot = await ctx.client.fetchAgent(agentId);
       const workspaceArchiveStamp = agentSnapshot?.agent?.archivedAt ?? null;
@@ -624,7 +583,8 @@ test.skipIf(process.platform === "win32")(
 
       events.length = 0;
       const undoPromise = ctx.client.undoWorkspaceArchive(workspaceId);
-      repo.releaseTeardown();
+      await gate.waitForUndo();
+      gate.release();
       await Promise.all([archivePromise, undoPromise]);
 
       await vi.waitFor(() => {
@@ -642,7 +602,7 @@ test.skipIf(process.platform === "win32")(
       expect(await isAgentArchived(secondActive.id)).toBe(false);
       expect(await isAgentArchived(preArchived.id)).toBe(true);
     } finally {
-      repo.releaseTeardown();
+      gate.release();
       await archivePromise?.catch(() => undefined);
       unsubAgent();
       unsubWorkspace();

@@ -101,6 +101,8 @@ export interface ArchiveByScopeRequest {
   // Aborting cancels the archive at its next checkpoint. Removing the worktree directory is the
   // point of no return: once it starts the archive completes.
   signal?: AbortSignal;
+  /** Roll back an unpublished checkout after workspace creation failed. */
+  rollbackCreatedCheckout?: boolean;
 }
 
 // Cancellation carries the operation stamp even before the workspace record is archived.
@@ -176,8 +178,7 @@ export async function resolveWorkspaceBackingPath(
 }
 
 // Resolves the in-scope record set, tears each down
-// (agents + terminals + record), then removes the backing directory iff it is
-// Paseo-owned AND no active workspace still references it.
+// (agents + terminals + record). Workspace archive retains the checkout for reopening.
 export async function archiveByScope(
   dependencies: ArchiveDependencies,
   request: ArchiveByScopeRequest,
@@ -242,7 +243,12 @@ async function archiveByScopeWithPriority(
       if (target.backing !== null) {
         const removal = await maybeRemoveDirectory(
           dependencies,
-          { requestId: request.requestId, checkpoint },
+          {
+            requestId: request.requestId,
+            checkpoint,
+            removeCheckout:
+              request.scope.kind === "worktree" || request.rollbackCreatedCheckout === true,
+          },
           target,
           archivedWorkspaceIds,
         );
@@ -550,7 +556,7 @@ async function archiveTargetRecords(
 
 async function maybeRemoveDirectory(
   dependencies: ArchiveDependencies,
-  request: { requestId: string; checkpoint: () => void },
+  request: { requestId: string; checkpoint: () => void; removeCheckout: boolean },
   target: ArchiveTarget,
   archivedWorkspaceIds: string[],
 ): Promise<{
@@ -562,7 +568,7 @@ async function maybeRemoveDirectory(
     // Missing ownership proof for a worktree-backed directory: the record
     // still archives, but the directory is left in place and surfaced.
     // Never delete an unproven directory.
-    if (backing?.expectsPaseoOwnership) {
+    if (request.removeCheckout && backing?.expectsPaseoOwnership) {
       const reason =
         "no ownership proof (not under the Paseo worktrees root, no paseo/worktree.json marker, no registry record)";
       dependencies.sessionLogger?.warn(
@@ -588,7 +594,11 @@ async function maybeRemoveDirectory(
     teardownTargets,
     target.checkoutWorkspaceIds,
   );
-  let untrustedBacking =
+  // Retain legacy checkout trust metadata, but never run destructive teardown
+  // hooks or remove a checkout when archiving its workspace record.
+  if (!request.removeCheckout) return { removedDirectory: false };
+
+  const untrustedBacking =
     teardownPlan.untrustedBacking || Boolean(await dependencies.isCheckoutUntrusted(backing.path));
   try {
     for (const teardownTarget of uniqueTeardownTargets(teardownPlan.allowedTargets)) {

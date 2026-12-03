@@ -1782,7 +1782,7 @@ describe("handlePaseoWorktreeArchiveRequest worktree scope", () => {
     });
   });
 
-  test("default scope archives a single workspace record and removes the directory on last reference", async () => {
+  test("default scope archives a single workspace record and retains the directory on last reference", async () => {
     const { tempDir, repoDir } = createGitRepo();
     cleanupPaths.push(tempDir);
 
@@ -1847,7 +1847,7 @@ describe("handlePaseoWorktreeArchiveRequest worktree scope", () => {
     );
 
     expect(archivedWorkspaceRecords).toEqual([workspaceId]);
-    expect(existsSync(created.worktreePath)).toBe(false);
+    expect(existsSync(created.worktreePath)).toBe(true);
     expect(
       emitted.find((message) => message.type === "paseo_worktree_archive_response"),
     ).toMatchObject({
@@ -1937,7 +1937,7 @@ describe("handlePaseoWorktreeArchiveRequest worktree scope", () => {
     });
   });
 
-  test("ignores deleteWorktreeFromDisk:true and derives directory removal from remaining references", async () => {
+  test("ignores deleteWorktreeFromDisk:true for workspace archive", async () => {
     const { tempDir, repoDir } = createGitRepo();
     cleanupPaths.push(tempDir);
 
@@ -2012,8 +2012,7 @@ describe("handlePaseoWorktreeArchiveRequest worktree scope", () => {
 
     archivedWorkspaceRecords.length = 0;
 
-    // Second archive: last reference, so removal is derived even though the flag
-    // is still ignored.
+    // Workspace archive retains the last checkout too.
     await handlePaseoWorktreeArchiveRequest(deps, {
       type: "paseo_worktree_archive_request",
       requestId: "req-delete-flag-second",
@@ -2025,7 +2024,7 @@ describe("handlePaseoWorktreeArchiveRequest worktree scope", () => {
     });
 
     expect(archivedWorkspaceRecords).toEqual([workspaceB]);
-    expect(existsSync(sharedCwd)).toBe(false);
+    expect(existsSync(sharedCwd)).toBe(true);
     expect(
       emitted.filter((message) => message.type === "paseo_worktree_archive_response"),
     ).toHaveLength(2);
