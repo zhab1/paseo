@@ -87,7 +87,8 @@ export function observeWorktreeNames(paseo: WorkspaceApi) {
         update(message) {
           if (message.type !== "workspace_update") return;
           const update = message.payload;
-          const updated = update.kind === "upsert" ? apply(update.workspace) : names.delete(update.id);
+          const updated =
+            update.kind === "upsert" ? apply(update.workspace) : names.delete(update.id);
           if (updated) publish();
         },
         error: recover,
@@ -108,7 +109,9 @@ export function observeWorktreeNames(paseo: WorkspaceApi) {
     get: (workspaceId: string) => names.get(workspaceId),
     subscribe(listener: () => void) {
       listeners.add(listener);
-      return () => { listeners.delete(listener); };
+      return () => {
+        listeners.delete(listener);
+      };
     },
     close() {
       lifetime.abort();
