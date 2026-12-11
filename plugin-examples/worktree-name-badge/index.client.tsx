@@ -12,7 +12,7 @@ export default function contribute(client: PluginClientContext) {
 
   function WorktreeName({ workspaceId }: PluginWorkspaceRowBadgeItemProps) {
     const name = useSyncExternalStore(names.subscribe, () => names.get(workspaceId));
-    return name ? <WorkspaceRowBadge label={name} tone="info" /> : null;
+    return name ? <WorkspaceRowBadge label={name} tone="muted" /> : null;
   }
 
   const remove = client.addWorkspaceRowBadgeItem({
