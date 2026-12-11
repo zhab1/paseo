@@ -1,4 +1,4 @@
-import { useSyncExternalStore } from "react";
+import { useMemo, useSyncExternalStore } from "react";
 import type {
   PluginClientContext,
   PluginWorkspaceRowBadgeItemProps,
@@ -31,29 +31,34 @@ export default function contribute(client: PluginClientContext) {
 
   function WorktreeName({ workspaceId, theme }: PluginWorkspaceRowBadgeItemProps) {
     const name = useSyncExternalStore(names.subscribe, () => names.get(workspaceId));
-    if (!name) return null;
     const color = softBlue(theme.colors.foregroundMuted);
-    return (
-      <View
-        accessibilityLabel={name}
-        style={{
-          flexDirection: "row",
-          alignItems: "center",
-          gap: 3,
-          borderColor: theme.colors.border,
-          borderWidth: StyleSheet.hairlineWidth,
-          borderRadius: 6,
-          paddingHorizontal: 4,
-          minWidth: 0,
-          flexShrink: 1,
-        }}
-      >
+    const borderColor = theme.colors.border;
+    const styles = useMemo(
+      () =>
+        StyleSheet.create({
+          pill: {
+            flexDirection: "row",
+            alignItems: "center",
+            gap: 3,
+            borderColor,
+            borderWidth: StyleSheet.hairlineWidth,
+            borderRadius: 6,
+            paddingHorizontal: 4,
+            minWidth: 0,
+            flexShrink: 1,
+          },
+          text: { color, fontSize: 12, lineHeight: 16, flexShrink: 1 },
+        }),
+      [borderColor, color],
+    );
+    return name ? (
+      <View accessibilityLabel={name} style={styles.pill}>
         <Icon icon="MessageCircle" color={color} size={12} />
-        <Text numberOfLines={1} style={{ color, fontSize: 12, lineHeight: 16, flexShrink: 1 }}>
+        <Text numberOfLines={1} style={styles.text}>
           {name}
         </Text>
       </View>
-    );
+    ) : null;
   }
 
   const remove = client.addWorkspaceRowBadgeItem({
