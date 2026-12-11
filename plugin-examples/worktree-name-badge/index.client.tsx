@@ -8,7 +8,7 @@ import { observeWorktreeNames } from "./client/directory";
 
 export default function contribute(client: PluginClientContext) {
   if (!client.addWorkspaceRowBadgeItem) return () => {};
-  const names = observeWorktreeNames(client.paseo.workspaces);
+  const names = observeWorktreeNames(client.paseo);
 
   function WorktreeName({ workspaceId }: PluginWorkspaceRowBadgeItemProps) {
     const name = useSyncExternalStore(names.subscribe, () => names.get(workspaceId));

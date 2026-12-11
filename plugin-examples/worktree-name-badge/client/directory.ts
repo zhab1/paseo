@@ -1,14 +1,19 @@
 import type { PluginClientContext } from "@getpaseo/plugin/client";
 
-type WorkspaceDirectory = Pick<PluginClientContext["paseo"]["workspaces"], "list">;
-type DirectorySnapshot = Awaited<ReturnType<WorkspaceDirectory["list"]>>;
+type WorkspaceApi = Pick<PluginClientContext["paseo"], "workspaces" | "observeEvents">;
+type DirectorySnapshot = Awaited<ReturnType<WorkspaceApi["workspaces"]["list"]>>;
 type Workspace = Pick<DirectorySnapshot["entries"][number], "id" | "worktreeSlug">;
 
-export function observeWorktreeNames(directory: WorkspaceDirectory) {
+const retryDelaysMs = [1_000, 4_000, 16_000];
+
+export function observeWorktreeNames(paseo: WorkspaceApi) {
   const listeners = new Set<() => void>();
   const names = new Map<string, string>();
-  let closed = false;
+  const lifetime = new AbortController();
+  const { signal } = lifetime;
   let stop = () => {};
+  let failures = 0;
+  let retryTimer: ReturnType<typeof setTimeout> | undefined;
 
   function apply(workspace: Workspace) {
     const name = workspace.worktreeSlug;
@@ -23,31 +28,81 @@ export function observeWorktreeNames(directory: WorkspaceDirectory) {
   }
 
   function reportFailure() {
-    if (!closed) console.warn("Worktree name badge could not read the workspace list.");
+    if (!signal.aborted) console.warn("Worktree name badge could not read the workspace list.");
   }
 
-  // A full directory subscription tracks removals for every row in the snapshot.
-  void directory.list({ subscribe: {}, sync: {}, includeBackground: true }).then(({ subscription }) => {
-    if (closed) return subscription.release();
-    const unsubscribe = subscription.subscribe({
-      snapshot(page) {
-        names.clear();
-        for (const workspace of page.entries) apply(workspace);
-        publish();
-      },
-      update(message) {
-        if (message.type !== "workspace_update") return;
-        const update = message.payload;
-        const updated = update.kind === "upsert" ? apply(update.workspace) : names.delete(update.id);
-        if (updated) publish();
-      },
-      error: reportFailure,
-    });
-    stop = () => {
-      unsubscribe();
-      void subscription.release().catch(reportFailure);
-    };
-  }).catch(reportFailure);
+  function disconnect() {
+    const cleanup = stop;
+    stop = () => {};
+    cleanup();
+  }
+
+  function recover() {
+    if (signal.aborted || retryTimer !== undefined) return;
+    disconnect();
+    const delay = retryDelaysMs[failures++];
+    if (delay === undefined) reportFailure();
+    else {
+      retryTimer = setTimeout(() => {
+        retryTimer = undefined;
+        void connect();
+      }, delay);
+    }
+    if (names.size > 0) {
+      names.clear();
+      publish();
+    }
+  }
+
+  async function connect() {
+    if (signal.aborted) return;
+    try {
+      if (failures > 0) {
+        // An empty event subscription waits for the SDK handshake without requesting any events.
+        const host = paseo.observeEvents([], { signal });
+        try {
+          await host.ready;
+        } finally {
+          void host.release().catch(reportFailure);
+        }
+        if (signal.aborted) return;
+      }
+      // A full directory subscription tracks removals for every row in the snapshot.
+      const { subscription } = await paseo.workspaces.list({
+        subscribe: {},
+        sync: {},
+        includeBackground: true,
+      });
+      if (signal.aborted) {
+        await subscription.release();
+        return;
+      }
+      const unsubscribe = subscription.subscribe({
+        snapshot(page) {
+          failures = 0;
+          names.clear();
+          for (const workspace of page.entries) apply(workspace);
+          publish();
+        },
+        update(message) {
+          if (message.type !== "workspace_update") return;
+          const update = message.payload;
+          const updated = update.kind === "upsert" ? apply(update.workspace) : names.delete(update.id);
+          if (updated) publish();
+        },
+        error: recover,
+      });
+      stop = () => {
+        unsubscribe();
+        void subscription.release().catch(reportFailure);
+      };
+      if (signal.aborted) disconnect();
+    } catch {
+      recover();
+    }
+  }
+
+  void connect();
 
   return {
     get: (workspaceId: string) => names.get(workspaceId),
@@ -56,9 +111,10 @@ export function observeWorktreeNames(directory: WorkspaceDirectory) {
       return () => { listeners.delete(listener); };
     },
     close() {
-      closed = true;
+      lifetime.abort();
+      clearTimeout(retryTimer);
       listeners.clear();
-      stop();
+      disconnect();
     },
   };
 }
