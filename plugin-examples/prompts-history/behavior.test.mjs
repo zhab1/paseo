@@ -640,6 +640,81 @@ for (const direction of ["before", "after"]) {
   });
 }
 
+for (const event of ["replacement", "subscription_restored"]) {
+  test(`an observation ${event} during the last scan leaves Retry available`, async (t) => {
+    t.mock.method(Date, "now", () => 0);
+    const first = row(1, "Previously selected");
+    const latest = row(146, "Prompt replaced during paging");
+    let afterReads = 0;
+    const fixture = historyFixture(
+      [first],
+      (direction) => {
+        if (direction === "after" && ++afterReads === 8 * 12) {
+          fixture.setRows([latest], "new-epoch");
+          fixture.emit(event);
+        }
+      },
+      1,
+    );
+    t.after(fixture.dispose);
+    const { history } = fixture;
+    history.observe(() => {});
+    await settle();
+    const stale = history.snapshot().prompt;
+    fixture.setRows([
+      first,
+      ...Array.from({ length: 144 }, (_, index) => row(index + 2, "Tool activity", "tool_call")),
+      latest,
+    ]);
+    fixture.emit({ type: "timeline", item: latest.item });
+    await settle();
+    assert.equal(afterReads, 8 * 12);
+    assert.equal(history.snapshot().pending, false);
+    assert.equal(history.snapshot().failed, "validation");
+    assert.equal(history.canAct(stale), false);
+    history.retry();
+    await settle();
+    assert.equal(fixture.calls.at(-1), "tail");
+    assert.equal(history.snapshot().prompt.text, latest.item.text);
+    assert.equal(history.snapshot().failed, null);
+  });
+}
+
+test("an empty reader can continue a capped forward search even after its next request times out", async (t) => {
+  t.mock.method(Date, "now", () => 0);
+  const first = row(1, "First tool activity", "tool_call");
+  const sent = row(146, "First sent prompt");
+  const fixture = historyFixture([first], undefined, 1);
+  t.after(fixture.dispose);
+  const { history } = fixture;
+  history.observe(() => {});
+  await settle();
+  fixture.setRows([
+    first,
+    ...Array.from({ length: 144 }, (_, index) => row(index + 2, "Tool activity", "tool_call")),
+    sent,
+  ]);
+  fixture.emit({ type: "timeline", item: sent.item });
+  await settle();
+  assert.deepEqual(fixture.calls, ["tail", ...Array(8 * 12).fill("after")]);
+  assert.equal(history.snapshot().prompt, undefined);
+  assert.equal(history.snapshot().hasOlder, false);
+  assert.equal(history.snapshot().hasNewer, true);
+  assert.equal(history.snapshot().failed, null);
+  fixture.failNextRead(
+    Object.assign(new Error("Synthetic timeout"), { code: "DAEMON_REQUEST_TIMEOUT" }),
+  );
+  history.retry();
+  await settle();
+  assert.equal(fixture.calls.at(-1), "after");
+  assert.equal(history.snapshot().failed, "after");
+  assert.equal(history.snapshot().hasNewer, true);
+  history.retry();
+  await settle();
+  assert.equal(history.snapshot().prompt.text, sent.item.text);
+  assert.equal(history.snapshot().failed, null);
+});
+
 test("the reader walks beyond its bounded window in both directions and keeps boundary requests bounded", async (t) => {
   const fixture = historyFixture(
     Array.from({ length: 155 }, (_, i) => row(i + 1, "Prompt " + (i + 1))),

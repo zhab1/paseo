@@ -298,7 +298,7 @@ export class History {
       this.dirty = false;
       return { direction: "tail" };
     }
-    if (this.seek?.direction === "after" && this.newer)
+    if (this.newer && (this.seek?.direction === "after" || !this.rows.length))
       return { direction: "after", cursor: this.newer };
     if (this.seek?.direction === "before" && this.older)
       return { direction: "before", cursor: this.older };
@@ -441,6 +441,17 @@ export class History {
     }
   }
 
+  private finishLoad() {
+    this.seek = undefined;
+    this.reading = undefined;
+    if (!this.failed) {
+      // An event can invalidate the final scan while its load still owns the reader.
+      if (this.needsValidation || this.epoch === null) this.failed = "validation";
+      else if (this.dirty && !this.newer) this.failed = "after";
+    }
+    this.publish();
+  }
+
   private async load() {
     if (this.reading || this.disposed || !this.stop) return;
     const reading = Symbol();
@@ -473,11 +484,7 @@ export class History {
         if (this.failed) break;
       }
     } finally {
-      if (this.reading === reading) {
-        this.seek = undefined;
-        this.reading = undefined;
-        this.publish();
-      }
+      if (this.reading === reading) this.finishLoad();
     }
   }
 

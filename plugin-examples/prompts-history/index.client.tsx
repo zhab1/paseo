@@ -154,6 +154,16 @@ interface ReaderControlsProps {
   onNewer: () => void;
 }
 
+function continuationLabel(view: HistoryView) {
+  const { pending, failed, prompt, hasOlder, hasNewer } = view;
+  if (pending) return undefined;
+  if (failed === "observation" || failed === "validation") return "Retry";
+  if (prompt) return undefined;
+  if (failed) return "Retry";
+  if (hasNewer) return "Look further forward";
+  if (hasOlder) return "Look further back";
+}
+
 function ReaderControls({
   view,
   colors,
@@ -166,20 +176,14 @@ function ReaderControls({
   onOlder,
   onNewer,
 }: ReaderControlsProps) {
-  const { prompt, hasOlder, hasNewer, pending, validating, failed, waiting } = view;
-  const retryHistory = failed === "observation" || failed === "validation";
+  const { prompt, hasOlder, hasNewer, validating, failed, waiting } = view;
+  const continuation = continuationLabel(view);
   const olderFailed = failed === "before" && hasOlder;
   const newerFailed = failed === "after";
   const canNavigate = Boolean(prompt) && !validating;
   let primary;
-  if (!pending && (retryHistory || (!prompt && (failed || hasOlder)))) {
-    primary = (
-      <ReaderButton
-        label={failed ? "Retry" : "Look further back"}
-        colors={colors}
-        onPress={onRetry}
-      />
-    );
+  if (continuation) {
+    primary = <ReaderButton label={continuation} colors={colors} onPress={onRetry} />;
   } else if (prompt) {
     primary = (
       <ReaderButton
@@ -354,6 +358,7 @@ export default function contribute(client: PluginClientContext) {
 
       let emptyMessage = "No sent prompts yet.";
       if (failed) emptyMessage = "Couldn’t load prompts.";
+      else if (hasNewer) emptyMessage = "No prompts loaded yet.";
       else if (hasOlder) emptyMessage = "No prompts in the latest activity.";
       let content = <Text style={emptyStyle}>{emptyMessage}</Text>;
       if (pending) content = <ActivityIndicator color={colors.foregroundMuted} />;
