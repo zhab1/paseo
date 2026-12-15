@@ -768,6 +768,51 @@ test("the text limit evicts consecutive long prompts before the row limit applie
   ]);
 });
 
+test("reopening keeps a freshly verified older selection when the tail followup times out", async (t) => {
+  t.mock.method(Date, "now", () => 0);
+  const saved = row(1, "Saved selection");
+  const latest = row(2, "More recent prompt");
+  let timeOutFollowup = false;
+  const fixture = historyFixture(
+    [saved, latest],
+    (direction) => {
+      if (direction === "tail" && timeOutFollowup) {
+        timeOutFollowup = false;
+        fixture.failNextRead(
+          Object.assign(new Error("Synthetic timeout"), { code: "DAEMON_REQUEST_TIMEOUT" }),
+        );
+      }
+    },
+    1,
+  );
+  t.after(fixture.dispose);
+  const { history } = fixture;
+  const close = history.observe(() => {});
+  await settle();
+  history.move("before");
+  const cached = history.snapshot().prompt;
+  assert.equal(cached.text, saved.item.text);
+  close();
+
+  fixture.setRows([saved, latest, row(3, "Recent tool activity", "tool_call")]);
+  timeOutFollowup = true;
+  const start = fixture.calls.length;
+  history.observe(() => {});
+  assert.equal(history.snapshot().prompt, cached);
+  assert.equal(history.canAct(cached), false);
+  await settle();
+  assert.deepEqual(fixture.calls.slice(start), ["tail", "before", "before"]);
+  const verified = history.snapshot().prompt;
+  assert.deepEqual(verified, cached);
+  assert.notEqual(verified, cached);
+  assert.equal(history.canAct(verified), true);
+  assert.equal(history.snapshot().failed, null);
+  assert.equal(history.snapshot().hasNewer, true);
+  history.move("after");
+  await settle();
+  assert.equal(history.snapshot().prompt.text, latest.item.text);
+});
+
 test("restoration keeps a freshly matched older selection and invalidates a missed same-epoch rewind", async (t) => {
   const fixture = historyFixture(
     Array.from({ length: 151 }, (_, i) => row(i + 1, "Prompt " + (i + 1))),

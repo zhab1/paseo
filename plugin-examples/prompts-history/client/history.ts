@@ -271,7 +271,7 @@ export class History {
     let tail = await this.readChecked(request, generation);
     if (!this.isCurrent(generation)) return;
     let restored: ValidatedSelection = { page: tail };
-    if (previous && !tail.timedOut && tail.epoch === this.epoch)
+    if (previous && tail.epoch === this.epoch)
       restored = await this.validateSelection(tail, previous, generation);
     if (!this.isCurrent(generation)) return;
     if (restored.stale) {
@@ -288,7 +288,7 @@ export class History {
     this.selected = selected?.seq;
     this.rows = [...page.rows].sort((a, b) => b.seq - a.seq);
     this.needsValidation = false;
-    if (tail.timedOut) this.failed = "tail";
+    if (page === tail && tail.timedOut) this.failed = "tail";
     this.trim(page === tail ? "tail" : "before");
     this.publish();
   }
