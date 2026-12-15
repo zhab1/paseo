@@ -115,7 +115,7 @@ export class History {
     const index = this.index;
     const next: View = {
       prompt: this.waitingForObservationError ? undefined : this.rows[index],
-      offset: this.offset === null || (this.newer && this.dirty) ? null : this.offset + index,
+      offset: this.offset === null || this.dirty ? null : this.offset + index,
       hasOlder: Boolean(this.older) || index + 1 < this.rows.length,
       hasNewer: Boolean(this.newer) || index > 0,
       pending: Boolean(this.reading),
@@ -312,26 +312,17 @@ export class History {
 
   private mergeRows(rows: Prompt[]) {
     const bySeq = new Map(this.rows.map((row) => [row.seq, row]));
-    let added = 0;
     for (const row of rows) {
       const saved = bySeq.get(row.seq);
-      if (!saved) added++;
       if (!samePrompt(saved, row)) bySeq.set(row.seq, row);
     }
     this.rows = [...bySeq.values()].sort((a, b) => b.seq - a.seq);
-    return added;
   }
 
-  private advanceWindow(
-    page: PromptPage,
-    direction: ReadDirection,
-    added: number,
-    canContinue: boolean,
-  ) {
+  private advanceWindow(page: PromptPage, direction: ReadDirection, canContinue: boolean) {
     if (direction === "after") {
       this.newer = page.hasNewer ? page.endCursor : null;
-      if (!this.newer) this.offset = 0;
-      else if (this.offset !== null) this.offset = Math.max(this.offset - added, 0);
+      this.offset = page.hasNewer ? null : 0;
     } else {
       this.older = page.hasOlder ? page.startCursor : null;
       if (direction === "tail") this.offset = 0;
@@ -356,7 +347,8 @@ export class History {
     if (this.epoch !== null && this.epoch !== page.epoch) this.reset();
     this.epoch = page.epoch;
     const previous = this.rows[this.index]?.seq;
-    this.advanceWindow(page, direction, this.mergeRows(page.rows), canContinue);
+    this.mergeRows(page.rows);
+    this.advanceWindow(page, direction, canContinue);
     if (this.listeners.size && previous !== undefined) this.selected = previous;
     else if (direction !== "before") this.selected = undefined;
     this.advanceSeek();

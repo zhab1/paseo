@@ -271,6 +271,34 @@ test("the client scan keeps the host's shortened text and data URLs incomplete",
   );
 });
 
+test("the client scan keeps a complete screenshot prompt copyable and marks real truncation", async () => {
+  const images = [
+    {
+      id: "img",
+      fileName: "screen.png",
+      mimeType: "image/png",
+      size: 1024,
+      path: "uploads/screen.png",
+    },
+  ];
+  const literal = "x".repeat(245_680) + "…[truncated 40 B]";
+  const oversized = "x".repeat(300_000);
+  const entries = [literal, oversized].map((text, index) => {
+    const entry = row(index + 1, text);
+    entry.item = limitAgentTimelineItemContent({ ...entry.item, images });
+    return entry;
+  });
+  assert.equal(entries[0].item.text, literal);
+  assert.notEqual(entries[1].item.text, oversized);
+  const read = promptReader(new Map([["screenshots", async () => page("screenshots", entries)]]));
+  const { rows } = await read({ agentId: "screenshots", direction: "tail" });
+  assert.equal(rows[0].text, literal);
+  assert.deepEqual(
+    rows.map(({ complete }) => complete),
+    [true, false],
+  );
+});
+
 test("the client scan preserves literal markers the host could not generate for an ordinary prompt", async () => {
   const prefix = "x".repeat(1024);
   const nearSharedCap = "x".repeat(122_780);
@@ -646,6 +674,41 @@ for (const direction of ["before", "after"]) {
     );
   });
 }
+
+test("the numeric position stays unknown until capped live catch-up reaches the head", async (t) => {
+  t.mock.method(performance, "now", () => 0);
+  const older = row(1, "Older prompt");
+  const selected = row(2, "Selected prompt");
+  const first = row(98, "First new prompt");
+  const latest = row(99, "Latest prompt");
+  const fixture = historyFixture([older, selected], undefined, 1);
+  t.after(fixture.dispose);
+  const { history } = fixture;
+  history.observe(() => {});
+  await settle();
+  assert.equal(history.snapshot().offset, 0);
+  fixture.setRows([
+    older,
+    selected,
+    ...Array.from({ length: 95 }, (_, index) => row(index + 3, "Tool activity", "tool_call")),
+    first,
+    latest,
+  ]);
+  fixture.emit({ type: "timeline", item: latest.item });
+  await settle();
+  assert.equal(history.snapshot().prompt.text, selected.item.text);
+  assert.equal(history.snapshot().hasNewer, true);
+  assert.equal(history.snapshot().offset, null);
+  history.move("after");
+  assert.equal(history.snapshot().prompt.text, first.item.text);
+  assert.equal(history.snapshot().offset, null);
+  history.move("after");
+  await settle();
+  assert.equal(history.snapshot().prompt.text, latest.item.text);
+  assert.equal(history.snapshot().offset, 0);
+  history.move("before");
+  assert.equal(history.snapshot().offset, 1);
+});
 
 for (const event of ["replacement", "subscription_restored"]) {
   test(`an observation ${event} during the last scan leaves Retry available`, async (t) => {
