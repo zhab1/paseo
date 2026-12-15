@@ -666,6 +666,13 @@ the local agent records, and the exact native root in `state_5.sqlite`. Retry if
 during the preview. The original account directory must have stayed with the same Codex account.
 The historical log records the thread UUID and does not contain a login identity.
 
+If the matching log has rotated out, look for an original or rotated daemon log from the original
+Linux host. You need a `Starting Codex app-server turn` entry that names both the Paseo agent ID and
+the native Codex thread UUID. Verification also requires the saved agent record and the original
+Codex account's `state_5.sqlite` and native rollout. The Codex directory alone cannot identify which
+thread belongs to the Paseo chat. Preserve the existing daemon logs, saved agent record, native index,
+and rollouts, including when the matching original log is unavailable.
+
 ```bash
 paseo daemon recover-codex-handle <agent-id> --home <paseo-home> --codex-home <codex-home>
 ```

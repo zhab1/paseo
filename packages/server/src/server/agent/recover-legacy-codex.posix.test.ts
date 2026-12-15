@@ -4,6 +4,7 @@ import {
   mkdir,
   mkdtemp,
   readFile,
+  readdir,
   realpath,
   rm,
   stat,
@@ -271,6 +272,30 @@ describe.skipIf(process.platform !== "linux")("legacy Codex handle recovery", ()
     await writeFile(path.join(home, "daemon.log"), agentTurn(otherId, otherThread));
     await expect(repair()).rejects.toThrow(/do not prove/);
     await expect(readFile(recordFile, "utf8")).resolves.toBe(original);
+  });
+
+  test("refuses recovery after the matching log rotates out and preserves saved records", async () => {
+    await rm(path.join(home, "daemon.log"));
+    const retainedLog = path.join(home, "20260102-1200-01-daemon.log");
+    await writeFile(retainedLog, agentTurn(otherId, otherThread));
+    const index = path.join(codexHome, "state_5.sqlite");
+    const savedFiles = [recordFile, rollout, index, retainedLog];
+    const snapshot = () =>
+      Promise.all([
+        ...savedFiles.map(async (file) => ({
+          bytes: await readFile(file),
+          mtime: (await stat(file, { bigint: true })).mtimeNs,
+        })),
+        ...[home, codexHome, path.dirname(rollout), path.dirname(recordFile)].map(
+          async (directory) => (await readdir(directory)).sort(),
+        ),
+      ]);
+    const before = await snapshot();
+
+    for (const apply of [false, true]) {
+      await expect(repair({ apply, threadId: apply ? threadId : undefined })).rejects.toThrow();
+      expect(await snapshot()).toEqual(before);
+    }
   });
 
   test("rejects a matching event copied from a different provider host", async () => {
