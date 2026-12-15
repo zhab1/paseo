@@ -1,12 +1,27 @@
 import assert from "node:assert/strict";
 import * as buffer from "node:buffer";
+import { registerHooks } from "node:module";
 import { join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { canUseComposer } from "./client/composer.ts";
-import { observeAgents } from "./client/directory.ts";
-import { History } from "./client/history.ts";
 import { readPrompts } from "./client/scan.ts";
+
+// Node's direct TypeScript runner needs file extensions. The plugin compiler
+// and the repository examples typecheck use bundler resolution.
+const directoryUrl = new URL("./client/directory.ts", import.meta.url).href;
+const historyUrl = new URL("./client/history.ts", import.meta.url).href;
+const resolution = registerHooks({
+  resolve(specifier, context, nextResolve) {
+    if (specifier === "./scan" && [directoryUrl, historyUrl].includes(context.parentURL))
+      return nextResolve("./scan.ts", context);
+    return nextResolve(specifier, context);
+  },
+});
+const [{ observeAgents }, { History }] = await Promise.all([
+  import(directoryUrl),
+  import(historyUrl),
+]);
+resolution.deregister();
 
 const packages =
   process.env.PASEO_TEST_PACKAGES ?? fileURLToPath(new URL("../../packages/", import.meta.url));
@@ -261,6 +276,7 @@ test("the client scan preserves literal markers the host could not generate for 
   const nearSharedCap = "x".repeat(122_780);
   const largePrefix = "x".repeat(200_000);
   const nearCap = "x".repeat(245_684);
+  const beyondCap = "x".repeat(250_000);
   const maxMb = Number((buffer.constants.MAX_STRING_LENGTH / (1024 * 1024)).toFixed(1));
   const cases = [
     ["terminal: ", "40 B", true],
@@ -279,6 +295,7 @@ test("the client scan preserves literal markers the host could not generate for 
     [nearCap, "40 B", true],
     [nearCap, "15.8 KB", true],
     [nearCap, "16.1 KB", false],
+    [beyondCap, "40.0 KB", true],
     [prefix, "0 B", true],
     [prefix, "1.0 B", true],
     [prefix, "1024 B", true],
@@ -316,19 +333,6 @@ test("the client scan preserves literal markers the host could not generate for 
     response.rows.map(({ text }) => text),
     entries.map(({ item }) => item.text),
   );
-});
-
-test("only the exact focused native composer can receive a prompt, even if a web draft has not published", () => {
-  const input = { context: "agent", prompt: "" };
-  const other = { context: "agent", prompt: "" };
-  const pendingWebText = "typing in the live editor";
-  assert.ok(pendingWebText && input.prompt === "");
-  assert.equal(canUseComposer("web", input, input), false);
-  assert.equal(canUseComposer("android", input, other), false);
-  assert.equal(canUseComposer("android", input, input), true);
-  input.prompt = "native draft";
-  assert.equal(canUseComposer("android", input, input), false);
-  assert.equal(canUseComposer("ios", { context: "draft", prompt: "" }, input), false);
 });
 
 const settle = () => new Promise((resolve) => setImmediate(resolve));
@@ -445,7 +449,7 @@ for (const { budget, toolPages, pages, elapsedPerPage } of [
     ];
     let now = 0;
     let advance = elapsedPerPage;
-    t.mock.method(Date, "now", () => now);
+    t.mock.method(performance, "now", () => now);
     const fixture = historyFixture(entries, () => {
       now += advance;
     });
@@ -468,7 +472,7 @@ for (const { budget, toolPages, pages, elapsedPerPage } of [
 }
 
 test("the client scan returns promptly on a tail match and caps prompt collection in either direction", async (t) => {
-  t.mock.method(Date, "now", () => 0);
+  t.mock.method(performance, "now", () => 0);
   const fixture = historyFixture(
     Array.from({ length: 19 }, (_, index) => row(index + 1, `Sent ${index + 1}`)),
     undefined,
@@ -494,13 +498,15 @@ test("the client scan returns promptly on a tail match and caps prompt collectio
   assert.deepEqual(fixture.calls, ["tail", ...Array(4).fill("before"), ...Array(4).fill("after")]);
 });
 
-test("a pending followup uses the remaining SDK timeout and Retry continues at the last good cursor", async (t) => {
+test("a pending followup keeps its SDK timeout after a wall-clock correction and Retry continues", async (t) => {
   const agentId = "timed-chat";
   const cursor = { epoch: "epoch-1", seq: 2 };
   const requests = [];
   const stalled = Promise.withResolvers();
   let now = 0;
-  t.mock.method(Date, "now", () => now);
+  let wallTime = 100_000;
+  t.mock.method(Date, "now", () => wallTime);
+  t.mock.method(performance, "now", () => now);
   const timeline = {
     subscribe() {
       return Object.assign(() => {}, { ready: Promise.resolve() });
@@ -509,6 +515,7 @@ test("a pending followup uses the remaining SDK timeout and Retry continues at t
       requests.push(options);
       if (requests.length === 1) {
         now = 300;
+        wallTime -= 10_000;
         return page(agentId, [row(3, "Tool output", "tool_call")], {
           startCursor: cursor,
           endCursor: { epoch: cursor.epoch, seq: 3 },
@@ -600,7 +607,7 @@ test("a generic observation error hides cached text before a denied readiness re
 
 for (const direction of ["before", "after"]) {
   test(`one ${direction} load across tool-only pages yields a usable continuation`, async (t) => {
-    t.mock.method(Date, "now", () => 0);
+    t.mock.method(performance, "now", () => 0);
     const first = row(1, "First sent prompt");
     const latest = row(146, "Latest sent prompt");
     const rows = [
@@ -642,7 +649,7 @@ for (const direction of ["before", "after"]) {
 
 for (const event of ["replacement", "subscription_restored"]) {
   test(`an observation ${event} during the last scan leaves Retry available`, async (t) => {
-    t.mock.method(Date, "now", () => 0);
+    t.mock.method(performance, "now", () => 0);
     const first = row(1, "Previously selected");
     const latest = row(146, "Prompt replaced during paging");
     let afterReads = 0;
@@ -681,7 +688,7 @@ for (const event of ["replacement", "subscription_restored"]) {
 }
 
 test("an empty reader can continue a capped forward search even after its next request times out", async (t) => {
-  t.mock.method(Date, "now", () => 0);
+  t.mock.method(performance, "now", () => 0);
   const first = row(1, "First tool activity", "tool_call");
   const sent = row(146, "First sent prompt");
   const fixture = historyFixture([first], undefined, 1);
@@ -769,7 +776,7 @@ test("the text limit evicts consecutive long prompts before the row limit applie
 });
 
 test("reopening keeps a freshly verified older selection when the tail followup times out", async (t) => {
-  t.mock.method(Date, "now", () => 0);
+  t.mock.method(performance, "now", () => 0);
   const saved = row(1, "Saved selection");
   const latest = row(2, "More recent prompt");
   let timeOutFollowup = false;

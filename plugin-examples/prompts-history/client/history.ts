@@ -6,7 +6,7 @@ import {
   type PromptPage,
   type PromptRequest,
   type Timeline,
-} from "./scan.ts";
+} from "./scan";
 
 type Observation = ReturnType<Timeline["subscribe"]>;
 type Direction = "before" | "after";

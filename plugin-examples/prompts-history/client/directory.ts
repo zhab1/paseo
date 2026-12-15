@@ -1,5 +1,5 @@
 import type { PluginClientContext } from "@getpaseo/plugin/client";
-import { accessDenied } from "./scan.ts";
+import { accessDenied } from "./scan";
 
 type Paseo = Pick<PluginClientContext["paseo"], "agents" | "observeEvents">;
 type Agent = Pick<

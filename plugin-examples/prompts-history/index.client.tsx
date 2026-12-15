@@ -17,13 +17,8 @@ import {
   type PressableStateCallbackType,
   type ScrollView as NativeScrollView,
 } from "react-native";
-import {
-  useComposers,
-  type PluginButtonContentProps,
-  type PluginClientContext,
-} from "@getpaseo/plugin/client";
+import type { PluginButtonContentProps, PluginClientContext } from "@getpaseo/plugin/client";
 import { copyText, Icon, ScrollView, useToast } from "@getpaseo/plugin/client/ui";
-import { canUseComposer } from "./client/composer";
 import { observeAgents } from "./client/directory";
 import { History } from "./client/history";
 
@@ -146,10 +141,8 @@ interface ReaderControlsProps {
   colors: Colors;
   copying: boolean;
   canAct: boolean;
-  canUse: boolean;
   onRetry: () => void;
   onCopy: () => void;
-  onUse: () => void;
   onOlder: () => void;
   onNewer: () => void;
 }
@@ -169,10 +162,8 @@ function ReaderControls({
   colors,
   copying,
   canAct,
-  canUse,
   onRetry,
   onCopy,
-  onUse,
   onOlder,
   onNewer,
 }: ReaderControlsProps) {
@@ -190,8 +181,7 @@ function ReaderControls({
         label="Copy"
         colors={colors}
         onPress={onCopy}
-        icon={canUse ? "Copy" : undefined}
-        primary={!canUse}
+        primary
         disabled={!canAct}
         loading={copying}
       />
@@ -208,7 +198,6 @@ function ReaderControls({
         loading={waiting === "before"}
       />
       {primary}
-      {canUse && <ReaderButton label="Use prompt" colors={colors} onPress={onUse} primary />}
       <ReaderButton
         label={newerFailed ? "Retry newer prompt" : "Newer prompt"}
         icon={newerFailed ? "RefreshCw" : "ChevronRight"}
@@ -261,7 +250,7 @@ export default function contribute(client: PluginClientContext) {
       return <Reader {...props} />;
     }
 
-    function Reader({ close, layout, theme: { colors } }: AgentContent) {
+    function Reader({ layout, theme: { colors } }: AgentContent) {
       const [history] = useState(() => getHistory(agentId));
       const mounted = useRef(false);
       useLayoutEffect(() => {
@@ -277,8 +266,6 @@ export default function contribute(client: PluginClientContext) {
       const { height } = useWindowDimensions();
       const toast = useToast();
       const [copying, setCopying] = useState(false);
-      const [composer] = useComposers({ agentId });
-      const [focused] = useComposers({ focused: true });
       const view = useSyncExternalStore(history.observe, history.snapshot, history.snapshot);
       const { prompt, hasOlder, hasNewer, pending, validating, failed } = view;
       const scroll = useRef<NativeScrollView>(null);
@@ -311,7 +298,6 @@ export default function contribute(client: PluginClientContext) {
       }, [prompt]);
 
       const canAct = prompt?.complete === true && !validating;
-      const canUse = canAct && canUseComposer(layout.platform, composer, focused);
       // The title occupies a row on Android. Use that space for position and date.
       const heading = headingFor(view);
       useLayoutEffect(() => {
@@ -320,19 +306,6 @@ export default function contribute(client: PluginClientContext) {
           pill.update({ title });
         }
       }, [heading]);
-
-      const insertPrompt = useCallback(() => {
-        if (!active || !mounted.current || !prompt || !history.canAct(prompt)) return;
-        // A button rendered before a keystroke or tab switch can still receive a press.
-        const [input] = client.composers({ agentId });
-        const [current] = client.composers({ focused: true });
-        if (!canUseComposer(layout.platform, input, current)) {
-          toast.error("Your composer changed. Copy the prompt instead.");
-          return;
-        }
-        input.insertText(prompt.text);
-        close();
-      }, [close, history, layout.platform, prompt, toast]);
 
       const copy = useCallback(async () => {
         if (!active || !mounted.current || !prompt || copying || !history.canAct(prompt)) return;
@@ -392,10 +365,8 @@ export default function contribute(client: PluginClientContext) {
             colors={colors}
             copying={copying}
             canAct={canAct}
-            canUse={canUse}
             onRetry={history.retry}
             onCopy={copy}
-            onUse={insertPrompt}
             onOlder={olderPrompt}
             onNewer={newerPrompt}
           />

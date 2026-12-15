@@ -1,6 +1,6 @@
 {
   "id": "prompts-history",
   "name": "Prompts History",
-  "description": "Browse and copy sent prompts from an existing chat. Use a prompt only in an empty composer.",
+  "description": "Browse and copy sent prompt text from an existing chat.",
   "requirements": { "paseo": ">=0.18.1" }
 }

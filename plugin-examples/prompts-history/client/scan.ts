@@ -47,6 +47,8 @@ const truncationMarker = /…\[truncated ([1-9]\d*)(\.\d)? (B|KB|MB)\]$/u;
 const minimumRetainedPrefix = 1024;
 const itemBudget = 256 * 1024;
 const textAllowance = (itemBudget * 15) / 16 - 32;
+// Even a bare user message spends 44 units on its object, keys and type.
+const maximumRetainedPrefix = textAllowance - 44;
 // Node and key costs for the row and its fields, plus the type string.
 const ordinaryMessageOverhead = 98;
 // The daemon's 64-bit Node/V8 can hold at most 2^29 - 24 UTF-16 units.
@@ -76,6 +78,7 @@ function isComplete({ text, messageId = "", clientMessageId = "", images }: User
   // The host exposes no truncation flag. Its limiter leaves at least 1024
   // UTF-16 units before a generated marker unless it drops a whole data URL.
   const prefix = marker.index;
+  if (prefix > maximumRetainedPrefix) return true;
   if (prefix > 0 && (prefix < minimumRetainedPrefix || text.startsWith("data:"))) return true;
   const [, whole, decimal, unit] = marker;
   const omitted = omittedUpperBound(whole, decimal, unit, prefix);
@@ -182,7 +185,7 @@ export async function readPrompts(
   const direction = forward ? "after" : "before";
   let cursor = request.direction === "tail" ? null : request.cursor;
   const promptTarget = request.direction === "tail" ? 1 : 12;
-  const start = Date.now();
+  const start = performance.now();
   let timeout = firstPageTimeoutMs;
   let result: PromptPage | undefined;
   for (let pages = 1; ; pages++) {
@@ -220,7 +223,7 @@ export async function readPrompts(
     const collected = collectPage(page, cursor, result, forward);
     result = collected.result;
     if (!collected.more || result.rows.length >= promptTarget || pages >= 12) return result;
-    timeout = scanBudgetMs - (Date.now() - start);
+    timeout = Math.floor(scanBudgetMs - (performance.now() - start));
     if (timeout <= 0) return { ...result, timedOut: true };
     cursor = collected.next;
   }
