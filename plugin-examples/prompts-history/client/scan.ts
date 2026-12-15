@@ -26,7 +26,7 @@ export interface PromptPage {
 }
 
 const scanBudgetMs = 1800;
-const firstPageTimeoutMs = 8000;
+const pageTimeoutMs = 8000;
 
 export function accessDenied(error: unknown) {
   // Timeline observation events carry the SDK error message, while readiness
@@ -195,7 +195,6 @@ export async function readPrompts(
   let cursor = request.direction === "tail" ? null : request.cursor;
   const promptTarget = request.direction === "tail" ? 1 : 12;
   const start = performance.now();
-  let timeout = firstPageTimeoutMs;
   let result: PromptPage | undefined;
   for (let pages = 1; ; pages++) {
     if (!isCurrent()) throw new Error("Prompt history changed.");
@@ -208,7 +207,7 @@ export async function readPrompts(
       ...position,
       projection: "projected" as const,
       limit: 100,
-      timeout,
+      timeout: pageTimeoutMs,
     };
     let page: TimelinePage;
     try {
@@ -232,8 +231,9 @@ export async function readPrompts(
     const collected = collectPage(page, cursor, result, forward);
     result = collected.result;
     if (!collected.more || result.rows.length >= promptTarget || pages >= 12) return result;
-    timeout = Math.floor(scanBudgetMs - (performance.now() - start));
-    if (timeout <= 0) return { ...result, timedOut: true };
+    // Measure the scan between complete pages. A following request gets the
+    // same useful timeout as the first, even near the end of this scan.
+    if (performance.now() - start >= scanBudgetMs) return result;
     cursor = collected.next;
   }
 }

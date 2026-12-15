@@ -466,7 +466,7 @@ export class History {
           prefetchOlder = false;
           continue;
         }
-        const request = this.request(prefetchOlder && scans < 3);
+        const request = this.request(prefetchOlder && (scans < 3 || !this.rows.length));
         if (!request) break;
         // An older prefetch after a newer read can evict the rows just loaded.
         if (request.direction === "after") prefetchOlder = false;

@@ -466,6 +466,7 @@ function historyFixture(initialEntries, afterPage, pageSize = 100) {
 for (const { budget, toolPages, pages, elapsedPerPage } of [
   { budget: "twelve-page", toolPages: 14, pages: 12, elapsedPerPage: 0 },
   { budget: "1,800 ms", toolPages: 4, pages: 2, elapsedPerPage: 900 },
+  { budget: "after a page used all but 4 ms", toolPages: 4, pages: 2, elapsedPerPage: 1796 },
 ]) {
   test(`the client scan stops a tool-only scan at its ${budget} budget and returns a usable cursor`, async (t) => {
     const sent = row(1, "Before the tool output");
@@ -485,6 +486,7 @@ for (const { budget, toolPages, pages, elapsedPerPage } of [
     const batch = await fixture.read({ direction: "tail" });
     assert.deepEqual(fixture.calls, ["tail", ...Array(pages - 1).fill("before")]);
     assert.deepEqual(batch.rows, []);
+    assert.equal(batch.timedOut, undefined);
     assert.equal(batch.hasOlder, true);
     assert.equal(batch.startCursor.seq, entries.length - pages * 100 + 1);
     assert.equal(batch.endCursor.seq, entries.length);
@@ -526,7 +528,7 @@ test("the client scan returns promptly on a tail match and caps prompt collectio
   assert.deepEqual(fixture.calls, ["tail", ...Array(4).fill("before"), ...Array(4).fill("after")]);
 });
 
-test("a pending followup keeps its SDK timeout after a wall-clock correction and Retry continues", async (t) => {
+test("a near-budget followup gets a normal SDK timeout and Retry keeps the confirmed cursor", async (t) => {
   const agentId = "timed-chat";
   const cursor = { epoch: "epoch-1", seq: 2 };
   const requests = [];
@@ -542,7 +544,7 @@ test("a pending followup keeps its SDK timeout after a wall-clock correction and
     async refetch(options) {
       requests.push(options);
       if (requests.length === 1) {
-        now = 300;
+        now = 1796;
         wallTime -= 10_000;
         return page(agentId, [row(3, "Tool output", "tool_call")], {
           startCursor: cursor,
@@ -560,7 +562,7 @@ test("a pending followup keeps its SDK timeout after a wall-clock correction and
   await settle();
   assert.equal(history.snapshot().pending, true);
   assert.equal(requests[0].timeout, 8000);
-  assert.equal(requests[1].timeout, 1500);
+  assert.equal(requests[1].timeout, 8000);
   stalled.reject(
     Object.assign(new Error("Synthetic daemon deadline"), { code: "DAEMON_REQUEST_TIMEOUT" }),
   );
