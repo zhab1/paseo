@@ -1,10 +1,9 @@
-import { existsSync, mkdtempSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
-import path from "node:path";
+import { existsSync } from "node:fs";
 import type { Page } from "@playwright/test";
 import { expect } from "../fixtures";
 import type { connectNewWorkspaceDaemonClient } from "./new-workspace";
 import { daemonWsRoutePattern } from "./daemon-port";
+import { parseWsJsonFrame } from "./ws-frames";
 import { getServerId } from "./server-id";
 import { expectWorkspaceAbsentFromSidebar } from "./sidebar";
 
@@ -100,18 +99,25 @@ export async function expectDirectoryPresence(directory: string, present: boolea
 
 export interface HeldArchiveRequest {
   waitForHeld(): Promise<void>;
+  release(): void;
   /** Sends the held request to the daemon naming a workspace it has no record of, so it refuses. */
   releaseForUnknownWorkspace(workspaceId: string): void;
 }
 
 /** Keeps the next archive request from reaching the daemon until the test releases it. */
-export async function holdNextArchiveRequest(page: Page): Promise<HeldArchiveRequest> {
+export async function holdNextArchiveRequest(
+  page: Page,
+  type:
+    | "archive_workspace_request"
+    | "workspace.archive.undo.request" = "archive_workspace_request",
+): Promise<HeldArchiveRequest> {
   let held: { request: SessionRequest; forward: (raw: string) => void } | null = null;
+  let released = false;
   await page.routeWebSocket(daemonWsRoutePattern(), (browser) => {
     const server = browser.connectToServer();
     browser.onMessage((message) => {
       const request = parseSessionRequest(message);
-      if (!held && request?.type === "archive_workspace_request") {
+      if (!held && request?.type === type) {
         held = { request, forward: (raw) => server.send(raw) };
         return;
       }
@@ -121,8 +127,14 @@ export async function holdNextArchiveRequest(page: Page): Promise<HeldArchiveReq
   });
   return {
     waitForHeld: () => expect.poll(() => held !== null).toBe(true),
+    release: () => {
+      if (!held || released) return;
+      released = true;
+      held.forward(JSON.stringify({ type: "session", message: held.request }));
+    },
     releaseForUnknownWorkspace: (workspaceId) => {
-      if (!held) throw new Error("No archive request is held");
+      if (!held || released) throw new Error("No archive request is held");
+      released = true;
       held.forward(JSON.stringify({ type: "session", message: { ...held.request, workspaceId } }));
     },
   };
@@ -134,33 +146,69 @@ interface SessionRequest {
   workspaceId: string;
 }
 
-function parseSessionRequest(message: string | Buffer): SessionRequest | null {
-  try {
-    const envelope = JSON.parse(typeof message === "string" ? message : message.toString("utf8"));
-    return envelope?.type === "session" ? envelope.message : null;
-  } catch {
-    return null;
-  }
-}
-
-export interface GatedTeardown {
-  /** The `paseo.json` config whose worktree teardown parks until released. */
-  paseoConfig: Record<string, unknown>;
-  expectStarted(): Promise<void>;
-  release(): void;
-}
-
-/** A worktree teardown that parks an archive mid-flight, so an undo lands while it runs. */
-export function createGatedTeardown(): GatedTeardown {
-  const gateDir = mkdtempSync(path.join(tmpdir(), "archive-undo-gate-"));
-  const startedPath = path.join(gateDir, "started");
-  const releasePath = path.join(gateDir, "release");
-  const teardown = `node -e "const fs=require('fs');fs.writeFileSync('${startedPath}','started');const timer=setInterval(()=>{if(fs.existsSync('${releasePath}'))clearInterval(timer)},20)"`;
-  return {
-    paseoConfig: { worktree: { teardown: [teardown] } },
-    expectStarted: () => expectDirectoryPresence(startedPath, true),
-    release: () => writeFileSync(releasePath, "release\n"),
+/** Hold the Undo reply at the browser while letting the daemon finish restoring the workspace. */
+export async function holdUndoResponseUntilRearchive(page: Page, workspaceId: string) {
+  let undoRequestId: string | undefined;
+  let rearchiveRequestId: string | undefined;
+  let held: (() => void) | undefined;
+  const responses: string[] = [];
+  const release = () => {
+    held?.();
+    held = undefined;
   };
+  await page.routeWebSocket(daemonWsRoutePattern(), (browser) => {
+    const server = browser.connectToServer();
+    browser.onMessage((frame) => {
+      const request = parseSessionRequest(frame);
+      if (request?.workspaceId === workspaceId) {
+        if (request.type === "workspace.archive.undo.request") undoRequestId = request.requestId;
+        if (request.type === "archive_workspace_request" && held) {
+          rearchiveRequestId = request.requestId;
+          release();
+        }
+      }
+      server.send(frame);
+    });
+    server.onMessage((frame) => {
+      const envelope = parseWsJsonFrame<{
+        type?: string;
+        message?: {
+          type: string;
+          payload?: { requestId?: string; error?: string | null; accepted?: boolean };
+        };
+      }>(frame);
+      const response = envelope?.type === "session" ? envelope.message : undefined;
+      if (
+        response?.type === "workspace.archive.undo.response" &&
+        undoRequestId &&
+        response.payload?.requestId === undoRequestId &&
+        response.payload.accepted === true
+      ) {
+        responses.push("undo");
+        held = () => browser.send(frame);
+        return;
+      }
+      if (
+        response?.type === "archive_workspace_response" &&
+        rearchiveRequestId &&
+        response.payload?.requestId === rearchiveRequestId &&
+        !response.payload.error
+      ) {
+        responses.push("archive");
+      }
+      browser.send(frame);
+    });
+  });
+  return {
+    waitForHeld: () => expect.poll(() => held !== undefined).toBe(true),
+    waitForResponses: () => expect.poll(() => responses).toEqual(["undo", "archive"]),
+    release,
+  };
+}
+
+function parseSessionRequest(message: string | Buffer): SessionRequest | null {
+  const envelope = parseWsJsonFrame<{ type?: unknown; message?: SessionRequest }>(message);
+  return envelope?.type === "session" ? (envelope.message ?? null) : null;
 }
 
 export function archivedToast(page: Page) {
@@ -170,12 +218,14 @@ export function archivedToast(page: Page) {
 export interface SidebarListLayout {
   /** Bottom edge of the list's visible area. */
   listBottom: number;
-  /** Bottom edges of the visible project and workspace rows, top to bottom. */
+  /** Bottom edges of the visible rows, the Archived header included, top to bottom. */
   rowBottoms: number[];
   rowHeight: number;
 }
 
 const SIDEBAR_LIST = "sidebar-project-workspace-list-scroll";
+const SIDEBAR_ROWS =
+  '[data-testid^="sidebar-workspace-row-"],[data-testid^="sidebar-project-row-"]';
 
 /** Scrolls the sidebar's workspace list to its end and reads where its rows sit. */
 export async function scrollSidebarListToEnd(page: Page): Promise<SidebarListLayout> {
@@ -187,13 +237,9 @@ export async function scrollSidebarListToEnd(page: Page): Promise<SidebarListLay
 
 /** Reads where the sidebar list's rows sit, without scrolling it. */
 export async function readSidebarListLayout(page: Page): Promise<SidebarListLayout> {
-  return page.getByTestId(SIDEBAR_LIST).evaluate((element) => {
+  return page.getByTestId(SIDEBAR_LIST).evaluate((element, selector) => {
     const visible = element.getBoundingClientRect();
-    const rows = Array.from(
-      element.querySelectorAll<HTMLElement>(
-        '[data-testid^="sidebar-workspace-row-"],[data-testid^="sidebar-project-row-"]',
-      ),
-    )
+    const rows = Array.from(element.querySelectorAll<HTMLElement>(selector))
       .map((row) => row.getBoundingClientRect())
       .filter((row) => row.height > 0 && row.bottom > visible.top && row.top < visible.bottom);
     return {
@@ -201,28 +247,27 @@ export async function readSidebarListLayout(page: Page): Promise<SidebarListLayo
       rowBottoms: rows.map((row) => row.bottom).sort((a, b) => a - b),
       rowHeight: Math.min(...rows.map((row) => row.height)),
     };
-  });
+  }, SIDEBAR_ROWS);
 }
 
-/**
- * Starts recording the bottom edge of the sidebar list's last row once per painted frame.
- * Resolves with one value per frame after `frameCount` frames.
- */
-export function recordLastRowBottomPerFrame(page: Page, frameCount: number): Promise<number[]> {
+/** Records the last row's positions until the archive toast finishes fading out. */
+export function recordLastRowDuringToastExpiry(page: Page): Promise<number[]> {
   return page.getByTestId(SIDEBAR_LIST).evaluate(
-    (element, count) =>
+    (element, selector) =>
       new Promise<number[]>((resolve) => {
         const bottoms: number[] = [];
         const sample = () => {
-          const rows = element.querySelectorAll<HTMLElement>(
-            '[data-testid^="sidebar-workspace-row-"],[data-testid^="sidebar-project-row-"]',
-          );
-          bottoms.push(Math.max(...Array.from(rows, (row) => row.getBoundingClientRect().bottom)));
-          if (bottoms.length >= count) resolve(bottoms);
-          else requestAnimationFrame(sample);
+          const rows = element.querySelectorAll<HTMLElement>(selector);
+          const bottom = Math.max(...Array.from(rows, (row) => row.getBoundingClientRect().bottom));
+          if (bottom !== bottoms.at(-1)) bottoms.push(bottom);
+          if (document.querySelector('[data-testid="workspace-archived-toast"]')) {
+            requestAnimationFrame(sample);
+          } else {
+            resolve(bottoms);
+          }
         };
-        requestAnimationFrame(sample);
+        sample();
       }),
-    frameCount,
+    SIDEBAR_ROWS,
   );
 }

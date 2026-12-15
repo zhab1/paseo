@@ -6,6 +6,8 @@ interface WorkspaceArchiveResult {
   workspaceId: string;
   status: "archived";
   archivedAt: string;
+  removedDirectory?: boolean;
+  directoryLeftBehind?: { path: string; reason: string };
 }
 
 const workspaceArchiveSchema: OutputSchema<WorkspaceArchiveResult> = {
@@ -14,12 +16,17 @@ const workspaceArchiveSchema: OutputSchema<WorkspaceArchiveResult> = {
     { header: "WORKSPACE ID", field: "workspaceId", width: 20 },
     { header: "STATUS", field: "status", width: 10 },
     { header: "ARCHIVED AT", field: "archivedAt", width: 26 },
+    { header: "RETAINED PATH", field: (item) => item.directoryLeftBehind?.path },
+    { header: "REASON", field: (item) => item.directoryLeftBehind?.reason },
   ],
 };
 
 export async function runArchiveCommand(
   workspaceId: string,
-  options: { host?: string; daemonTarget: import("../../utils/daemon-target.js").DaemonTarget },
+  options: {
+    host?: string;
+    daemonTarget: import("../../utils/daemon-target.js").DaemonTarget;
+  },
   _command: Command,
 ): Promise<SingleResult<WorkspaceArchiveResult>> {
   const host = getDaemonHost({ target: options.daemonTarget });
@@ -40,7 +47,13 @@ export async function runArchiveCommand(
     }
     return {
       type: "single",
-      data: { workspaceId, status: "archived", archivedAt: payload.archivedAt },
+      data: {
+        workspaceId,
+        status: "archived",
+        archivedAt: payload.archivedAt,
+        removedDirectory: payload.removedDirectory,
+        directoryLeftBehind: payload.directoryLeftBehind,
+      },
       schema: workspaceArchiveSchema,
     };
   } catch (error) {

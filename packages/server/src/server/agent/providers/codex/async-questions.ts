@@ -17,6 +17,7 @@ const ItemSchema = z.object({
 });
 const RecordSchema = z.object({
   item: ItemSchema,
+  turnId: z.string().optional(),
   resolution: z.union([z.literal("dismissed"), z.array(z.string())]).optional(),
 });
 type QuestionRecord = z.infer<typeof RecordSchema>;
@@ -83,10 +84,10 @@ export class CodexAsyncQuestions {
     }
   }
 
-  receive(item: unknown): AgentPermissionRequest | null {
+  receive(item: unknown, turnId?: string): AgentPermissionRequest | null {
     const parsed = ItemSchema.safeParse(item);
     if (!parsed.success || this.records.has(requestId(parsed.data.id))) return null;
-    const record = { item: parsed.data };
+    const record = { item: parsed.data, ...(turnId ? { turnId } : {}) };
     this.records.set(requestId(parsed.data.id), record);
     return toPermission(record);
   }
@@ -114,7 +115,7 @@ export class CodexAsyncQuestions {
     if (response.behavior === "allow") {
       const answers = z.record(z.string(), z.string()).parse(response.updatedInput?.answers);
       resolution = record.item.questions.map((_, index) => {
-        const answer = answers[`Question ${index + 1}`]?.trim();
+        const answer = (answers[String(index)] ?? answers[`Question ${index + 1}`])?.trim();
         if (!answer) throw new Error(`Answer Question ${index + 1} before submitting`);
         return answer;
       });
@@ -139,10 +140,30 @@ export class CodexAsyncQuestions {
     return record ? toTimeline(record) : null;
   }
 
-  retain(itemIds: ReadonlySet<string>): string[] {
+  rememberTurn(itemId: string, turnId: string | undefined): void {
+    const record = this.records.get(requestId(itemId));
+    if (record && turnId && !record.turnId) record.turnId = turnId;
+  }
+
+  unboundPendingItemIds(): Set<string> {
+    const ids = new Set<string>();
+    for (const { item, turnId, resolution } of this.records.values()) {
+      if (!turnId && resolution === undefined) ids.add(item.id);
+    }
+    return ids;
+  }
+
+  hasTrackedTurns(): boolean {
+    for (const record of this.records.values()) {
+      if (record.turnId) return true;
+    }
+    return false;
+  }
+
+  retireTurns(turnIds: ReadonlySet<string>): string[] {
     const removedPendingIds: string[] = [];
     for (const [id, record] of this.records) {
-      if (itemIds.has(record.item.id)) continue;
+      if (!record.turnId || !turnIds.has(record.turnId)) continue;
       this.records.delete(id);
       if (record.resolution === undefined) removedPendingIds.push(id);
     }

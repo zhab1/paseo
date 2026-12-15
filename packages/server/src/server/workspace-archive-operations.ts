@@ -9,6 +9,7 @@ export type WorkspaceArchiveOutcome =
 
 export interface WorkspaceArchiveUndoInput {
   archivedAt?: string;
+  allowLegacyFallback?: boolean;
 }
 
 interface PendingArchive {
@@ -17,11 +18,12 @@ interface PendingArchive {
 }
 
 type LaneEntry =
-  | { kind: "archiving"; controller: AbortController; done: Promise<WorkspaceArchiveOutcome> }
+  | ({ kind: "archiving"; force: boolean } & PendingArchive)
   | {
       kind: "restoring";
       pendingArchive: PendingArchive | null;
       supersededBy: Promise<void> | null;
+      archive?: WorkspaceArchiveUndoInput;
       done: Promise<void>;
     }
   | { kind: "undoing"; done: Promise<void> };
@@ -30,12 +32,12 @@ type LaneEntry =
  * Daemon-wide coordinator for workspace archive, undo, and restore operations.
  *
  * Per-workspace lanes:
- * - An archive while one runs joins it.
+ * - An archive while one runs joins it if both requests use the same removal policy.
  * - An undo while an archive runs (including when a restore queued behind it) aborts the archive,
  *   waits for it to stop, then restores.
  * - A restore while an archive runs waits for the archive without aborting it, then restores.
  * - An archive while an undo or restore runs waits for it, then archives.
- * - A duplicate undo or restore while recovery runs joins it.
+ * - Duplicate recovery requests join. An undo following an ordinary restore also restores its chat cohort.
  *
  * Per-checkout gates:
  * - Any archive or recovery mutating the same backing checkout directory (including CLI worktree
@@ -75,10 +77,14 @@ export class WorkspaceArchiveOperations {
   archive(
     workspaceId: string,
     run: (signal: AbortSignal) => Promise<ArchiveResult>,
+    force = false,
   ): Promise<WorkspaceArchiveOutcome> {
     const current = this.lanes.get(workspaceId);
     if (current?.kind === "archiving") {
-      return current.done;
+      if (current.force === force) return current.done;
+      return Promise.reject(
+        new Error("An archive with different force settings is already running."),
+      );
     }
     const controller = new AbortController();
     const done = (async (): Promise<WorkspaceArchiveOutcome> => {
@@ -91,7 +97,7 @@ export class WorkspaceArchiveOperations {
         return { kind: "canceled", archivedAt: error.archivedAt };
       }
     })();
-    this.claim(workspaceId, { kind: "archiving", controller, done });
+    this.claim(workspaceId, { kind: "archiving", force, controller, done });
     return done;
   }
 
@@ -103,9 +109,6 @@ export class WorkspaceArchiveOperations {
     if (current?.kind === "undoing") {
       return current.done;
     }
-    if (current?.kind === "restoring" && current.pendingArchive === null) {
-      return current.done;
-    }
     let pendingArchive: PendingArchive | null = null;
     if (current?.kind === "archiving") {
       pendingArchive = { controller: current.controller, done: current.done };
@@ -114,10 +117,15 @@ export class WorkspaceArchiveOperations {
     }
     pendingArchive?.controller.abort();
     const done = (async () => {
+      if (current?.kind === "restoring" && !pendingArchive) {
+        await settled(current.done);
+        await restore(current.archive ?? {});
+        return;
+      }
       const outcome = pendingArchive ? await pendingArchive.done.catch(() => undefined) : undefined;
       await restore({ archivedAt: outcome?.kind === "canceled" ? outcome.archivedAt : undefined });
     })();
-    if (current?.kind === "restoring") {
+    if (current?.kind === "restoring" && pendingArchive) {
       current.supersededBy = done;
     }
     this.claim(workspaceId, { kind: "undoing", done });
@@ -129,7 +137,12 @@ export class WorkspaceArchiveOperations {
    * across daemon sessions share one outcome and wait for checkout + validation to settle.
    * When queued behind an in-flight archive, the archive stays cancelable by a subsequent undo.
    */
-  restore(workspaceId: string, run: () => Promise<void>): Promise<void> {
+  restore(
+    workspaceId: string,
+    run: (
+      captureArchive: (archivedAt: string | null, allowLegacyFallback: boolean) => void,
+    ) => Promise<void>,
+  ): Promise<void> {
     const current = this.lanes.get(workspaceId);
     if (current?.kind === "undoing" || current?.kind === "restoring") {
       return current.done;
@@ -153,7 +166,9 @@ export class WorkspaceArchiveOperations {
       } else {
         await settled(current?.done);
       }
-      await run();
+      await run((archivedAt, allowLegacyFallback) => {
+        if (archivedAt) entry.archive = { archivedAt, allowLegacyFallback };
+      });
     })();
     this.claim(workspaceId, entry);
     return entry.done;

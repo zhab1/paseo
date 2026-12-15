@@ -22,7 +22,7 @@ import { useCreateFlowStore } from "@/stores/create-flow-store";
 import type { Agent } from "@/stores/session-store";
 import { useWorkspaceFields } from "@/stores/session-store-hooks";
 import { useWorkspaceDraftSubmissionStore } from "@/stores/workspace-draft-submission-store";
-import { uploadImageAttachments } from "@/attachments/service";
+import { prepareImageAttachmentsForSend } from "@/attachments/service";
 import { shouldAutoFocusWorkspaceDraftComposer } from "@/screens/workspace/workspace-draft-pane-focus";
 import {
   resolveDraftWorkingDirectory,
@@ -190,14 +190,15 @@ async function submitDraftCreateRequest(input: {
   });
 
   const attachmentsArray = Array.isArray(attachments) ? attachments : [];
-  const uploadedImageAttachments = await uploadImageAttachments({ client, images });
-  const mergedAttachments = [...attachmentsArray, ...(uploadedImageAttachments ?? [])];
+  const imagePayload = await prepareImageAttachmentsForSend({ client, images });
+  const mergedAttachments = [...attachmentsArray, ...(imagePayload.attachments ?? [])];
   const request = {
     config,
     workspaceId,
     initialPrompt: text,
     clientMessageId: attempt.clientMessageId,
     ...(Object.keys(composerState.metadata).length > 0 ? { metadata: composerState.metadata } : {}),
+    ...(imagePayload.images ? { images: imagePayload.images } : {}),
     ...(mergedAttachments.length > 0 ? { attachments: mergedAttachments } : {}),
   };
   const result = await client.createAgent({
@@ -564,7 +565,13 @@ export function WorkspaceDraftComposer({
   return (
     <View style={animatedStaticStyles.inputAreaWrapper} onLayout={onInputAreaLayout}>
       {importPillPress && !isComposerFullscreen ? (
-        <View style={styles.importPillRow} dataSet={CHAT_COLUMN_RAIL_DATASET}>
+        <View
+          style={[
+            styles.importPillRow,
+            isCompactFormFactor ? styles.importPillRowCompact : styles.importPillRowWide,
+          ]}
+          dataSet={CHAT_COLUMN_RAIL_DATASET}
+        >
           <View style={styles.importPillContent}>
             <ComposerImportPill onPress={importPillPress} />
           </View>
@@ -586,6 +593,7 @@ export function WorkspaceDraftComposer({
         onOpenWorkspaceAttachment={handleOpenWorkspaceAttachment}
         onChangeAttachments={draftInput.setAttachments}
         cwd={composerState.workingDir}
+        getDraftRevision={draftInput.getRevision}
         clearDraft={draftInput.clear}
         editingSession={editingSession}
         autoFocus={shouldAutoFocusWorkspaceDraftComposer({ isPaneFocused, isSubmitting })}
@@ -613,15 +621,15 @@ const styles = StyleSheet.create((theme) => ({
   importPillRow: {
     width: "100%",
     paddingHorizontal: theme.spacing[4],
-    paddingTop: {
-      xs: COMPOSER_PILL_CLEARANCE.compact,
-      md: COMPOSER_PILL_CLEARANCE.wide,
-    },
-    paddingBottom: {
-      xs: COMPOSER_PILL_CLEARANCE.compact,
-      md: COMPOSER_PILL_CLEARANCE.wide,
-    },
     alignItems: "center",
+  },
+  importPillRowCompact: {
+    paddingTop: COMPOSER_PILL_CLEARANCE.compact,
+    paddingBottom: COMPOSER_PILL_CLEARANCE.compact,
+  },
+  importPillRowWide: {
+    paddingTop: COMPOSER_PILL_CLEARANCE.wide,
+    paddingBottom: COMPOSER_PILL_CLEARANCE.wide,
   },
   importPillContent: {
     width: "100%",

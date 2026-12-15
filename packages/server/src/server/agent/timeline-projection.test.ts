@@ -8,6 +8,48 @@ import {
 } from "./timeline-projection.js";
 
 describe("projectTimelineRows", () => {
+  test("folds a proven legacy Codex child update into an unmarked saved spawn only", () => {
+    const timestamp = "2026-02-13T00:00:00.000Z";
+    const spawn = {
+      type: "tool_call" as const,
+      name: "Sub-agent",
+      callId: "legacy-spawn",
+      status: "running" as const,
+      error: null,
+      detail: { type: "sub_agent" as const, subAgentType: "Worker", log: "", actions: [] },
+    };
+    const previous = { seq: 1, timestamp, provider: "codex" as const, turnId: "one", item: spawn };
+    const update = {
+      ...previous,
+      seq: 2,
+      turnId: "two",
+      item: { ...spawn, status: "completed" as const, metadata: { codexLegacyChildCall: true } },
+    };
+    const expected = [
+      {
+        seqStart: 1,
+        seqEnd: 2,
+        turnId: "one",
+        item: { callId: "legacy-spawn", status: "completed", metadata: { codexChildSpawn: true } },
+      },
+    ];
+    expect(projectTimelineRows({ rows: [previous, update], mode: "projected" })).toMatchObject(
+      expected,
+    );
+    expect(
+      projectTimelineRows({
+        rows: [{ ...previous, provider: "claude" }, update],
+        mode: "projected",
+      }),
+    ).toHaveLength(2);
+    expect(
+      projectTimelineRows({
+        rows: [previous, { ...update, item: { ...update.item, metadata: undefined } }],
+        mode: "projected",
+      }),
+    ).toHaveLength(2);
+  });
+
   test("merges adjacent assistant chunks in projected mode", () => {
     const rows: AgentTimelineRow[] = [
       {
@@ -974,7 +1016,7 @@ describe("selectProjectedTimelinePage", () => {
     expect(anchoredPage.hasOlder).toBe(false);
   });
 
-  test("tail resets within its limit when an omitted tool completion is the newest seq", () => {
+  test("budgeted tail resets within its limit when an omitted tool completion is the newest seq", () => {
     const rows: AgentTimelineRow[] = [
       toolRow(1, "running"),
       ...Array.from({ length: 499 }, (_, index) => ({
@@ -985,7 +1027,12 @@ describe("selectProjectedTimelinePage", () => {
       toolRow(501, "completed"),
     ];
 
-    const page = selectProjectedTimelinePage({ rows, direction: "tail", limit: 100 });
+    const page = selectProjectedTimelinePage({
+      rows,
+      direction: "tail",
+      limit: 100,
+      pageBudget: { bytes: Infinity, itemBytes: () => 0 },
+    });
 
     expect(page.entries).toHaveLength(100);
     expect(page.entries.some((entry) => entry.item.type === "tool_call")).toBe(false);

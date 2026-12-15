@@ -18,7 +18,8 @@ function finish() {
   process.exit(0);
 }
 
-process.stdout.write("\\x1b]11;?\\x07");
+// Raw mode before the query: a reply that arrives while the tty still echoes
+// would be printed on the capture line as a second "]11;rgb:".
 if (process.stdin.isTTY) {
   process.stdin.setRawMode(true);
 }
@@ -26,6 +27,7 @@ process.stdin.resume();
 process.stdin.on("data", (chunk) => {
   captured = Buffer.concat([captured, chunk]);
 });
+process.stdout.write("\\x1b]11;?\\x07");
 setTimeout(finish, 700);
 `;
 
@@ -339,6 +341,14 @@ test.describe("Terminal protocol queries", () => {
       return terminalId;
     };
 
+    const runProbe = async (args: string) => {
+      // Send each probe in one input event. Typing the runner's Node path character
+      // by character 13 times can consume the whole test timeout on CI.
+      await terminalInput(page).focus();
+      await page.keyboard.insertText(`"${process.execPath}" palette-probe.cjs ${args}`);
+      await page.keyboard.press("Enter");
+    };
+
     const runPaletteChecks = async (
       terminalId: string,
       scenario: TerminalPaletteScenario,
@@ -351,17 +361,13 @@ test.describe("Terminal protocol queries", () => {
         await expectTerminalOutput(terminalId, `CFGBG=${scenario.colorFgBg}`);
       }
       for (const code of [10, 11, 12] as const) {
-        await surface.pressSequentially(`${process.execPath} palette-probe.cjs osc ${code}\n`, {
-          delay: 0,
-        });
+        await runProbe(`osc ${code}`);
         await expectTerminalOutput(
           terminalId,
           `OSC_COLOR_OK:${code}:ESC]${code};${scenario.colors[code]}ESC\\`,
         );
       }
-      await surface.pressSequentially(`${process.execPath} palette-probe.cjs dsr996\n`, {
-        delay: 0,
-      });
+      await runProbe("dsr996");
       await expectTerminalOutput(terminalId, `DSR996_OK:${scenario.schemeCode}`);
     };
 
@@ -376,10 +382,7 @@ test.describe("Terminal protocol queries", () => {
       });
 
       // 2. Start DEC 2031 watcher in that running Light terminal, then toggle Light -> Dark -> Light.
-      await terminalSurface(page).pressSequentially(
-        `${process.execPath} palette-probe.cjs watch2031\n`,
-        { delay: 0 },
-      );
+      await runProbe("watch2031");
       await expectTerminalOutput(lightTerminalId, "WATCH2031_READY");
 
       await selectAppThemeInApp(page, "Dark");
@@ -392,6 +395,8 @@ test.describe("Terminal protocol queries", () => {
       await terminalSurface(page).click();
       await terminalSurface(page).pressSequentially("Q", { delay: 0 });
       await expectTerminalOutput(lightTerminalId, "WATCH2031_DONE");
+      // One report per switch: a second responder would deliver each switch twice.
+      expect(watch2031Events(await terminalOutput(lightTerminalId))).toEqual(["1", "2"]);
 
       await selectAppThemeInApp(page, "Dark");
       await runPaletteChecks(lightTerminalId, TERMINAL_PALETTE_SCENARIOS.dark, {
@@ -426,6 +431,10 @@ test.describe("Terminal protocol queries", () => {
   async function terminalOutput(terminalId: string): Promise<string> {
     const capture = await harness.client.captureTerminal(terminalId);
     return capture.lines.join("").replace(/\s/g, "");
+  }
+
+  function watch2031Events(output: string): string[] {
+    return [...output.matchAll(/WATCH2031_EVENT:([12])/g)].map(([, scheme]) => scheme);
   }
 
   async function expectTerminalOutput(terminalId: string, text: string): Promise<void> {

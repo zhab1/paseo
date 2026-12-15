@@ -33,7 +33,9 @@ async function withPendingPlan(
   runScenario: (plan: PendingPlanLifecycle) => Promise<void>,
 ): Promise<void> {
   const workdir = mkdtempSync(join(tmpdir(), "codex-plan-cancel-"));
-  const appServer = createFakeCodexAppServer();
+  const appServer = createFakeCodexAppServer({
+    "turn/start": () => ({ turn: { id: "plan-turn" } }),
+  });
   const client = new ProcessExitCodexClient([appServer]);
   const session = await client.createSession({
     provider: "codex",

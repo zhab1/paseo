@@ -32,14 +32,18 @@ test.describe("Workspace archive with worktree backing", () => {
 
   test.afterEach(async () => {
     for (const directory of createdWorktreeDirectories) {
-      await archiveWorkspaceFromDaemon(client, directory).catch(() => undefined);
+      await archiveWorkspaceFromDaemon(client, directory, { scope: "worktree" }).catch(
+        () => undefined,
+      );
     }
     createdWorktreeDirectories.clear();
     await client?.close().catch(() => undefined);
     await tempRepo?.cleanup().catch(() => undefined);
   });
 
-  test("a managed worktree remains until its last workspace is archived", async ({ page }) => {
+  test("archiving both workspaces keeps their shared checkout until explicit worktree archive", async ({
+    page,
+  }) => {
     const serverId = getServerId();
     await openProjectViaDaemon(client, tempRepo.path);
     const first = await createWorktreeViaDaemon(client, {
@@ -76,6 +80,10 @@ test.describe("Workspace archive with worktree backing", () => {
     await archiveWorkspaceFromSidebar(page, sibling.id);
 
     await expectWorkspaceAbsentFromSidebar(page, sibling.id);
+    expect(existsSync(first.workspaceDirectory)).toBe(true);
+
+    await archiveWorkspaceFromDaemon(client, first.workspaceDirectory, { scope: "worktree" });
     await expect.poll(() => existsSync(first.workspaceDirectory), { timeout: 30_000 }).toBe(false);
+    createdWorktreeDirectories.delete(first.workspaceDirectory);
   });
 });

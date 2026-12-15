@@ -1,16 +1,17 @@
+import { existsSync } from "node:fs";
 import { test, expect, type Page } from "../support/fixtures";
 import { gotoAppShell } from "../support/helpers/app";
 import { seedWorkspace, type SeededWorkspace } from "../support/helpers/seed-client";
 import { selectSidebarStatusGrouping } from "../support/helpers/sidebar";
 import {
-  createGatedTeardown,
+  holdNextArchiveRequest,
   pressArchiveShortcut,
   workspaceRow,
 } from "../support/helpers/workspace-archive-undo";
 
 // The archive shortcut used to be registered by the sidebar row itself, so it did nothing whenever
-// the row was unmounted — a collapsed project section being the common case. It now lives in a
-// single always-mounted handler keyed on the active route selection, like the pin shortcut.
+// the row was unmounted. It now lives in a single always-mounted handler keyed on the active route
+// selection, like the pin shortcut, so it works under any folded header.
 // Returns the workspace route, so the test can assert archiving redirected off it.
 async function openWorkspace(page: Page, workspaceId: string): Promise<string> {
   const row = workspaceRow(page, workspaceId);
@@ -29,7 +30,9 @@ async function collapseProjectSection(page: Page, project: SeededWorkspace): Pro
   await expect(header).toHaveCount(1, { timeout: 30_000 });
 
   await header.click();
-  await expect(workspaceRow(page, project.workspaceId)).toHaveCount(0, { timeout: 10_000 });
+  await expect(header).toHaveAttribute("aria-expanded", "false", { timeout: 10_000 });
+  // The open workspace's row stays under the folded header; nothing else does.
+  await expect(workspaceRow(page, project.workspaceId)).toHaveCount(1);
 }
 
 async function collapseStatusGroupContaining(page: Page, workspaceId: string): Promise<void> {
@@ -42,8 +45,10 @@ async function collapseStatusGroupContaining(page: Page, workspaceId: string): P
   const bucket = rowsTestId?.replace("sidebar-status-group-rows-", "");
   expect(bucket).toBeTruthy();
 
-  await page.getByTestId(`sidebar-status-group-${bucket}`).click();
-  await expect(workspaceRow(page, workspaceId)).toHaveCount(0, { timeout: 10_000 });
+  const header = page.getByTestId(`sidebar-status-group-${bucket}`);
+  await header.click();
+  await expect(header).toHaveAttribute("aria-expanded", "false", { timeout: 10_000 });
+  await expect(workspaceRow(page, workspaceId)).toHaveCount(1);
 }
 
 async function expectArchived(page: Page, workspace: SeededWorkspace, workspaceUrl: string) {
@@ -57,7 +62,9 @@ async function expectArchived(page: Page, workspace: SeededWorkspace, workspaceU
 }
 
 test.describe("Archive workspace shortcut", () => {
-  test("archives the active workspace while its row is rendered", async ({ page }) => {
+  test("archives the active workspace while its row is rendered without removing its local checkout", async ({
+    page,
+  }) => {
     const workspace = await seedWorkspace({ repoPrefix: "archive-shortcut-expanded-" });
 
     try {
@@ -67,6 +74,7 @@ test.describe("Archive workspace shortcut", () => {
       await pressArchiveShortcut(page);
 
       await expectArchived(page, workspace, workspaceUrl);
+      expect(existsSync(workspace.repoPath)).toBe(true);
     } finally {
       await workspace.cleanup();
     }
@@ -108,14 +116,9 @@ test.describe("Archive workspace shortcut", () => {
     }
   });
 
-  test("archives a different workspace while the first worktree is still tearing down", async ({
-    page,
-  }) => {
-    const teardown = createGatedTeardown();
-    const project = await seedWorkspace({
-      repoPrefix: "archive-shortcut-teardown-",
-      repo: { paseoConfig: teardown.paseoConfig },
-    });
+  test("archives a different workspace while the first archive is pending", async ({ page }) => {
+    const first = await holdNextArchiveRequest(page);
+    const project = await seedWorkspace({ repoPrefix: "archive-shortcut-teardown-" });
     const next = await seedWorkspace({ repoPrefix: "archive-shortcut-next-" });
 
     try {
@@ -129,10 +132,10 @@ test.describe("Archive workspace shortcut", () => {
       if (!worktree) throw new Error(error ?? "Could not seed the worktree");
       await gotoAppShell(page);
 
-      await test.step("start the first archive and wait for its teardown", async () => {
+      await test.step("start the first archive and hold its request", async () => {
         await openWorkspace(page, worktree.id);
         await pressArchiveShortcut(page);
-        await teardown.expectStarted();
+        await first.waitForHeld();
       });
 
       await test.step("archive the second workspace before the first archive finishes", async () => {
@@ -141,7 +144,7 @@ test.describe("Archive workspace shortcut", () => {
         await expectArchived(page, next, workspaceUrl);
       });
     } finally {
-      teardown.release();
+      first.release();
       await project.cleanup();
       await next.cleanup();
     }

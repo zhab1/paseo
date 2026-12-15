@@ -1,9 +1,17 @@
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  cpSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import pino, { type Logger } from "pino";
-import { afterEach, describe, expect, test, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, describe, expect, test, vi } from "vitest";
 
 import type { ForgeService } from "../services/forge-service.js";
 import { createRealpathAwarePathMatcher } from "../utils/path.js";
@@ -94,24 +102,39 @@ function createGitHubServiceStub(): ForgeService {
   };
 }
 
-function createGitRepo(): { tempDir: string; repoDir: string } {
-  const tempDir = mkdtempSync(path.join(tmpdir(), "workspace-archive-service-"));
-  cleanupPaths.push(tempDir);
-  const repoDir = path.join(tempDir, "repo");
-  mkdirSync(repoDir, { recursive: true });
-  execFileSync("git", ["init", "-b", "main"], { cwd: repoDir, stdio: "pipe" });
+let templateRepoDir: string;
+
+beforeAll(() => {
+  templateRepoDir = mkdtempSync(path.join(tmpdir(), "workspace-archive-template-"));
+  execFileSync("git", ["init", "-b", "main"], { cwd: templateRepoDir, stdio: "pipe" });
   execFileSync("git", ["config", "user.email", "test@getpaseo.local"], {
-    cwd: repoDir,
+    cwd: templateRepoDir,
     stdio: "pipe",
   });
   execFileSync("git", ["config", "user.name", "Paseo Test"], {
-    cwd: repoDir,
+    cwd: templateRepoDir,
     stdio: "pipe",
   });
   execFileSync("git", ["-c", "commit.gpgsign=false", "commit", "--allow-empty", "-m", "initial"], {
-    cwd: repoDir,
+    cwd: templateRepoDir,
     stdio: "pipe",
   });
+});
+
+afterAll(() => {
+  rmSync(templateRepoDir, { recursive: true, force: true });
+});
+
+function createFixtureDirectory(): string {
+  const tempDir = mkdtempSync(path.join(tmpdir(), "workspace-archive-service-"));
+  cleanupPaths.push(tempDir);
+  return tempDir;
+}
+
+function createGitRepo(): { tempDir: string; repoDir: string } {
+  const tempDir = createFixtureDirectory();
+  const repoDir = path.join(tempDir, "repo");
+  cpSync(templateRepoDir, repoDir, { recursive: true });
   return { tempDir, repoDir };
 }
 
@@ -359,7 +382,7 @@ describe("archiveByScope", () => {
         requestId: "slug-archive",
       },
     );
-    expect(result).toEqual({ ok: true, removedAgents: [] });
+    expect(result).toMatchObject({ ok: true, removedAgents: [], removedDirectory: true });
     expect(existsSync(worktreePath)).toBe(false);
   });
 
@@ -1109,7 +1132,7 @@ describe("archiveByScope", () => {
   });
 
   test("workspace scope never removes a non-Paseo-owned directory", async () => {
-    const { tempDir } = createGitRepo();
+    const tempDir = createFixtureDirectory();
     const localCheckoutDir = mkdtempSync(path.join(tempDir, "local-checkout-"));
     const workspaceId = "ws-local-checkout";
 
@@ -1165,7 +1188,7 @@ describe("archiveByScope", () => {
   });
 
   test("workspace scope with unknown workspace id is a clean no-op", async () => {
-    const { tempDir } = createGitRepo();
+    const tempDir = createFixtureDirectory();
     const paseoHome = path.join(tempDir, ".paseo");
 
     const deps = createArchiveDeps({
@@ -1191,9 +1214,13 @@ describe("archiveByScope", () => {
     expect(deps.emitWorkspaceUpdatesForWorkspaceIds).not.toHaveBeenCalled();
   });
 
-  test.each(["intact", "missing"] as const)(
-    "worktree scope removes an owned directory with zero matching records and %s Git administration",
-    async (gitAdministration) => {
+  test.each([
+    { gitAdministration: "intact", force: false, removed: true },
+    { gitAdministration: "missing", force: false, removed: false },
+    { gitAdministration: "missing", force: true, removed: true },
+  ])(
+    "worktree scope with $gitAdministration Git administration and force=$force",
+    async ({ gitAdministration, force, removed }) => {
       const { tempDir, repoDir } = createGitRepo();
       const paseoHome = path.join(tempDir, ".paseo");
       const worktree = await createPaseoOwnedWorktree(repoDir, paseoHome, "zero-records");
@@ -1212,14 +1239,18 @@ describe("archiveByScope", () => {
       const result = await archiveByScope(dependencies, {
         scope: { kind: "worktree", targetPath: worktree.worktreePath },
         requestId: "req-zero-records",
+        force,
       });
 
-      assertArchiveResult(result, {
-        archivedWorkspaceIds: [],
-        removedDirectory: true,
-      });
-      expect(existsSync(worktree.worktreePath)).toBe(false);
-      expect(invalidateWorktrees).toHaveBeenCalledTimes(1);
+      expect(result).toMatchObject({ archivedWorkspaceIds: [], removedDirectory: removed });
+      if (!removed) {
+        expect(result.directoryLeftBehind).toEqual({
+          path: worktree.worktreePath,
+          reason: "Git could not check the worktree for uncommitted changes.",
+        });
+      }
+      expect(existsSync(worktree.worktreePath)).toBe(!removed);
+      expect(invalidateWorktrees).toHaveBeenCalledTimes(Number(removed));
     },
   );
 
@@ -1753,3 +1784,49 @@ test.each(["outer", "inner"])(
     expect(readFileSync(dirtyFile, "utf8")).toBe("keep-inner");
   },
 );
+
+test("never deletes an enclosing Paseo worktree when archiving a managed directory record inside it", async () => {
+  const { repoDir } = createGitRepo();
+  const outerHome = path.dirname(repoDir);
+  const enclosing = await createWorktree({
+    cwd: repoDir,
+    worktreeSlug: "enclosing",
+    source: { kind: "branch-off", baseBranch: "main", branchName: "enclosing" },
+    paseoHome: outerHome,
+  });
+  const nestedHome = path.join(enclosing.worktreePath, ".dev", "paseo-home");
+  const managedDir = path.join(nestedHome, "workspaces", "wks_1111111111111111");
+  mkdirSync(managedDir, { recursive: true });
+  writeFileSync(path.join(enclosing.worktreePath, "keep.txt"), "enclosing-worktree");
+
+  const activeWorkspaces: ActiveWorkspaceRef[] = [
+    {
+      workspaceId: "wks_1111111111111111",
+      cwd: managedDir,
+      // Simulate corrupted stale worktree placement persisted by an unguarded reconciliation pass.
+      kind: "worktree",
+      worktreeRoot: enclosing.worktreePath,
+      isPaseoOwnedWorktree: true,
+      isPaseoOwnedDirectory: true,
+      mainRepoRoot: repoDir,
+    },
+  ];
+  const deps = createArchiveDeps({
+    paseoHome: nestedHome,
+    activeWorkspaces,
+  });
+
+  const result = await archiveByScope(deps, {
+    scope: { kind: "workspace", workspaceId: "wks_1111111111111111" },
+    requestId: "archive-managed-inside-worktree",
+  });
+
+  expect(result.archivedWorkspaceIds).toEqual(["wks_1111111111111111"]);
+  expect(result.removedDirectory).toBe(false);
+  expect(existsSync(enclosing.worktreePath)).toBe(true);
+  expect(existsSync(managedDir)).toBe(true);
+  expect(readFileSync(path.join(enclosing.worktreePath, "keep.txt"), "utf8")).toBe(
+    "enclosing-worktree",
+  );
+  expect(await listPaseoWorktrees({ cwd: repoDir, paseoHome: outerHome })).toHaveLength(1);
+});

@@ -5,6 +5,7 @@ import path from "node:path";
 import { afterEach, expect, test, vi } from "vitest";
 
 import type { ForgeService } from "../services/forge-service.js";
+import type { PluginLifecycle } from "./plugins/lifecycle/index.js";
 import type { WorkspaceGitRuntimeSnapshot, WorkspaceGitService } from "./workspace-git-service.js";
 import type {
   PersistedProjectRecord,
@@ -12,6 +13,7 @@ import type {
   ProjectRegistry,
   WorkspaceRegistry,
 } from "./workspace-registry.js";
+import { FileBackedWorkspaceRegistry } from "./workspace-registry.js";
 import { createWorkspaceProvisioningService } from "./session/workspace-provisioning/workspace-provisioning-service.js";
 import { createTestLogger } from "../test-utils/test-logger.js";
 import {
@@ -330,7 +332,7 @@ test("removes a new worktree when its ref does not contain the selected project 
   ).toBe(false);
 });
 
-test("removes a new worktree when workspace persistence fails", async () => {
+test("removes a new worktree when its project is missing", async () => {
   const { repoDir, tempDir } = createGitRepo();
   cleanupPaths.push(tempDir);
   const paseoHome = path.join(tempDir, ".paseo");
@@ -358,6 +360,89 @@ test("removes a new worktree when workspace persistence fails", async () => {
       .toString()
       .includes("persistence-failure"),
   ).toBe(false);
+});
+
+test("removes a new worktree if its workspace record cannot be written for a valid project", async () => {
+  const { repoDir, tempDir } = createGitRepo();
+  cleanupPaths.push(tempDir);
+  const paseoHome = path.join(tempDir, ".paseo");
+  const writeRecords = vi.fn(async () => {
+    throw new Error("workspace write failed");
+  });
+  const registry = new FileBackedWorkspaceRegistry(
+    path.join(tempDir, "workspaces.v2.json"),
+    createTestLogger(),
+    { writeRecords },
+  );
+  const observer = vi.fn();
+  registry.subscribeToMutations(observer);
+  const deps = createDeps({ registry });
+  const projectId = "project-valid";
+  deps.projects.set(
+    projectId,
+    createPersistedProjectRecordForTest({
+      projectId,
+      rootPath: repoDir,
+      displayName: "Repository",
+    }),
+  );
+  const worktreeSlug = "write-failure";
+  const checkout = path.join(await getPaseoWorktreesRoot(repoDir, paseoHome), worktreeSlug);
+
+  await expect(
+    createPaseoWorktree({ cwd: repoDir, projectId, worktreeSlug, paseoHome }, deps),
+  ).rejects.toThrow("workspace write failed");
+  expect(writeRecords).toHaveBeenCalledOnce();
+  expect(observer).not.toHaveBeenCalled();
+  expect(await registry.listAll()).toEqual([]);
+  expect(existsSync(checkout)).toBe(false);
+  expect(
+    execFileSync("git", ["worktree", "list", "--porcelain"], { cwd: repoDir, encoding: "utf8" }),
+  ).not.toContain(worktreeSlug);
+});
+
+test("keeps a committed checkout and observer edits when post-publication work fails", async () => {
+  const { repoDir, tempDir } = createGitRepo();
+  cleanupPaths.push(tempDir);
+  const paseoHome = path.join(tempDir, ".paseo");
+  const registry = new FileBackedWorkspaceRegistry(
+    path.join(tempDir, "workspaces.v2.json"),
+    createTestLogger(),
+  );
+  const observer = vi.fn(({ workspace }: { workspace: PersistedWorkspaceRecord | null }) => {
+    if (!workspace) return;
+    writeFileSync(path.join(workspace.cwd, "published-note"), "keep this edit\n");
+    throw new Error("observer failed after publication");
+  });
+  registry.subscribeToMutations(observer);
+  const deps = createDeps({ registry });
+  const provision = deps.workspaceProvisioning.createWorkspaceForWorktree;
+  deps.workspaceProvisioning.createWorkspaceForWorktree = async (input) => {
+    await provision(input);
+    throw new Error("post-publication work failed");
+  };
+  await expect(
+    createPaseoWorktree(
+      {
+        cwd: repoDir,
+        worktreeSlug: "publication-failure",
+        paseoHome,
+      },
+      deps,
+    ),
+  ).rejects.toThrow("post-publication work failed");
+
+  const checkout = path.join(
+    await getPaseoWorktreesRoot(repoDir, paseoHome),
+    "publication-failure",
+  );
+  expect(readFileSync(path.join(checkout, "published-note"), "utf8")).toBe("keep this edit\n");
+  expect(observer).toHaveBeenCalledOnce();
+  const reopened = new FileBackedWorkspaceRegistry(
+    path.join(tempDir, "workspaces.v2.json"),
+    createTestLogger(),
+  );
+  expect(await reopened.listAll()).toMatchObject([{ cwd: checkout }]);
 });
 
 test("maps a nested cwd from an existing Paseo worktree into the next worktree", async () => {
@@ -831,8 +916,9 @@ test("does not mark checkout branch worktrees as eligible for first-agent rename
   expect(await readPaseoWorktreeMetadata(created.worktree.worktreePath)).toMatchObject({
     version: 1,
     baseRefName: "main",
+    baseRef: "refs/heads/main",
   });
-  expect(created.workspace.baseBranch).toBe("main");
+  expect(created.workspace.baseBranch).toBe("refs/heads/main");
   await expect(
     attemptFirstAgentBranchAutoName({
       cwd: created.worktree.worktreePath,
@@ -1081,15 +1167,119 @@ test.skipIf(isPlatform("win32"))(
   },
 );
 
+test("passes untrusted: true to worktree.create.after and workspace.create.after for cross-repository checkouts and false for normal workspaces", async () => {
+  const { repoDir, tempDir } = createGitHubPrRemoteRepo();
+  cleanupPaths.push(tempDir);
+
+  const worktreeAfterPayloads: unknown[] = [];
+  const workspaceAfterPayloads: unknown[] = [];
+  const lifecycle: PluginLifecycle = {
+    wait: async (_name, payload) => {
+      worktreeAfterPayloads.push(payload);
+    },
+    emit: (name, event) => {
+      if (name === "workspace.create.after") {
+        workspaceAfterPayloads.push(event);
+      }
+    },
+    before: async (_name, request) => request,
+  };
+
+  const deps = createDeps({ lifecycle });
+  deps.github.getPullRequestCheckoutTarget = async ({ number }) => ({
+    number,
+    baseRefName: "main",
+    headRefName: `pr-${number}`,
+    headOwnerLogin: "fork-owner",
+    headRepositorySshUrl: null,
+    headRepositoryUrl: "https://github.com/fork-owner/repo.git",
+    isCrossRepository: true,
+    checkoutRefs: [{ remoteName: "origin", remoteRef: `refs/pull/${number}/head` }],
+  });
+
+  // 1. Cross-repository PR checkout -> untrusted: true
+  const forkCheckout = await createPaseoWorktree(
+    {
+      cwd: repoDir,
+      action: "checkout",
+      checkoutSource: { kind: "change_request", forge: "github", number: 123 },
+      paseoHome: path.join(tempDir, ".paseo"),
+    },
+    deps,
+  );
+  expect(forkCheckout.created).toBe(true);
+
+  // 2. Normal branch-off worktree -> untrusted: false
+  const normalWorktree = await createPaseoWorktree(
+    {
+      cwd: repoDir,
+      branchName: "feature/trusted",
+      worktreeSlug: "feature-trusted",
+      paseoHome: path.join(tempDir, ".paseo"),
+    },
+    deps,
+  );
+  expect(normalWorktree.created).toBe(true);
+
+  // 3. Normal local directory workspace -> untrusted: false
+  const localWorkspace = await deps.workspaceProvisioning.createWorkspaceForDirectory(repoDir);
+
+  const matchesRepoDir = createRealpathAwarePathMatcher(repoDir);
+  expect(worktreeAfterPayloads).toEqual([
+    {
+      worktree: {
+        path: forkCheckout.worktree.worktreePath,
+        branch: forkCheckout.worktree.branchName,
+        sourceCheckout: expect.any(String),
+        untrusted: true,
+      },
+    },
+    {
+      worktree: {
+        path: normalWorktree.worktree.worktreePath,
+        branch: normalWorktree.worktree.branchName,
+        sourceCheckout: expect.any(String),
+        untrusted: false,
+      },
+    },
+  ]);
+  for (const payload of worktreeAfterPayloads as { worktree: { sourceCheckout: string } }[]) {
+    expect(matchesRepoDir(payload.worktree.sourceCheckout)).toBe(true);
+  }
+  expect(workspaceAfterPayloads).toEqual([
+    {
+      workspace: expect.objectContaining({
+        id: forkCheckout.workspace.workspaceId,
+        untrusted: true,
+      }),
+    },
+    {
+      workspace: expect.objectContaining({
+        id: normalWorktree.workspace.workspaceId,
+        untrusted: false,
+      }),
+    },
+    {
+      workspace: expect.objectContaining({
+        id: localWorkspace.workspaceId,
+        untrusted: false,
+      }),
+    },
+  ]);
+});
+
 interface TestDeps extends CreatePaseoWorktreeDeps {
   projects: Map<string, PersistedProjectRecord>;
   workspaces: Map<string, PersistedWorkspaceRecord>;
+  workspaceProvisioning: ReturnType<typeof createWorkspaceProvisioningService>;
 }
 
 function createDeps(options?: {
   events?: string[];
   projects?: Map<string, PersistedProjectRecord>;
   workspaces?: Map<string, PersistedWorkspaceRecord>;
+  lifecycle?: PluginLifecycle;
+  registry?: WorkspaceRegistry;
 }): TestDeps {
   const events = options?.events ?? [];
   const projects = options?.projects ?? new Map<string, PersistedProjectRecord>();
@@ -1123,7 +1313,7 @@ function createDeps(options?: {
       projects.delete(projectId);
     },
   };
-  const workspaceRegistry: WorkspaceRegistry = {
+  const workspaceRegistry: WorkspaceRegistry = options?.registry ?? {
     initialize: async () => {},
     existsOnDisk: async () => true,
     listAll: async () => Array.from(workspaces.values()),
@@ -1136,9 +1326,10 @@ function createDeps(options?: {
       workspaces.set(workspaceId, updated);
       return updated;
     },
-    upsert: async (record) => {
-      events.push(`workspace:${record.workspaceId}`);
+    upsert: async (record, context) => {
       workspaces.set(record.workspaceId, record);
+      context?.onCommitted?.();
+      events.push(`workspace:${record.workspaceId}`);
     },
     archive: async (workspaceId, archivedAt) => {
       const workspace = workspaces.get(workspaceId);
@@ -1156,10 +1347,12 @@ function createDeps(options?: {
     workspaceGitService,
     isDirectory: async () => true,
     logger: createTestLogger(),
+    lifecycle: options?.lifecycle,
   });
 
   return {
     github: createGitHubServiceStub(),
+    lifecycle: options?.lifecycle,
     projects,
     workspaces,
     workspaceGitService,
@@ -1291,7 +1484,6 @@ function createWorkspaceGitServiceStub(): WorkspaceGitService {
         throw new Error("Create worktree requires a git repository");
       }
     },
-    resolveDefaultBranch: async () => "main",
     refresh: async () => {},
     requestWorkingTreeWatch: async (cwd) => ({
       repoRoot: cwd,

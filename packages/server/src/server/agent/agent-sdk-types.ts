@@ -1,13 +1,18 @@
-import type {
-  AgentMetric,
-  AgentOptionControl,
-  AgentOptionSelectControl,
-  AgentOptionToggleControl,
-  AgentProviderNotice,
-  AgentTaskItem,
-  JsonValue,
-  ProviderOptions,
-  ToolPolicy,
+import {
+  AGENT_MODE_PERMISSION_TIERS,
+  type AgentMetric,
+  type AgentModePermissionTier,
+  type AgentOptionControl,
+  type AgentOptionSelectControl,
+  type AgentOptionToggleControl,
+  type AgentProviderNotice,
+  type AgentTaskItem,
+  type JsonValue,
+  type McpToolIdentity,
+  type ProviderOptions,
+  type ProviderSwitchContextSummary,
+  type ProviderSwitchTimelineItem,
+  type ToolPolicy,
 } from "@getpaseo/protocol/agent-types";
 import type { AgentMessage } from "@getpaseo/protocol/agent-message";
 import type { AgentAttachment, ProviderInstallationInspection } from "@getpaseo/protocol/messages";
@@ -19,14 +24,20 @@ import type {
   ProviderUpdateResult,
 } from "@getpaseo/plugin/server/provider";
 import type { PaseoToolCatalog } from "./tools/types.js";
+import type { ProviderSubagentDescriptor } from "./provider-subagents/store.js";
 
+export { AGENT_MODE_PERMISSION_TIERS };
 export type {
   AgentMetric,
+  AgentModePermissionTier,
   AgentOptionControl,
   AgentOptionSelectControl,
   AgentOptionToggleControl,
   AgentProviderNotice,
   AgentTaskItem,
+  McpToolIdentity,
+  ProviderSwitchContextSummary,
+  ProviderSwitchTimelineItem,
 };
 
 export type AgentProvider = string;
@@ -91,6 +102,7 @@ export interface AgentMode {
   description?: string;
   icon?: string;
   colorTier?: string;
+  permissionTier?: AgentModePermissionTier;
   isUnattended?: boolean;
 }
 
@@ -189,12 +201,17 @@ export interface AgentCapabilityFlags {
   supportsSessionListing?: boolean;
   supportsDynamicModes: boolean;
   supportsMcpServers: boolean;
+  /** When false, HTTP MCP servers (such as Paseo's loopback endpoint) are not supported even if stdio MCP works. */
+  supportsHttpMcpServers?: boolean;
   supportsNativePaseoTools?: boolean;
+  /** When false, launch-only `pluginAppendSystemPrompt` instructions are ignored by this provider. */
+  supportsAppendSystemPrompt?: boolean;
   supportsReasoningStream: boolean;
   supportsToolInvocations: boolean;
   supportsRewindConversation?: boolean;
   supportsRewindFiles?: boolean;
   supportsRewindBoth?: boolean;
+  supportsActiveTurnSteering?: boolean;
 }
 
 export interface AgentPersistenceHandle {
@@ -214,7 +231,6 @@ export type AgentPromptContentBlock =
       type: "image";
       data: string;
       mimeType: string;
-      uploadedImage?: import("@getpaseo/protocol/agent-types").UploadedImage;
     }
   | AgentAttachment;
 
@@ -372,6 +388,7 @@ interface ToolCallBase {
   type: "tool_call";
   callId: string;
   name: string;
+  mcp?: McpToolIdentity;
   detail: ToolCallDetail;
   metadata?: Record<string, unknown>;
   /** Set when the row is a delivered agent message rather than a provider tool call. */
@@ -434,7 +451,8 @@ export type AgentTimelineItem =
       message: string;
     }
   | CompactionTimelineItem
-  | PluginTimelineItem;
+  | PluginTimelineItem
+  | ProviderSwitchTimelineItem;
 
 export type AgentStreamEvent =
   | { type: "subscription_blocked"; provider: AgentProvider }
@@ -447,6 +465,8 @@ export type AgentStreamEvent =
       turnId?: string;
       /** Shown on the completed turn's footer. */
       metrics?: AgentMetric[];
+      /** True when a claimed replacement or ready queued follow-up is starting next. */
+      nextTurnPending?: boolean;
     }
   | { type: "usage_updated"; provider: AgentProvider; usage: AgentUsage; turnId?: string }
   /** Full replacement of the metrics shown for the session. An empty list clears them. */
@@ -480,13 +500,22 @@ export type AgentStreamEvent =
       turnId?: string;
       subscriptionLimit?: { type: "five_hour"; resetsAt: number } | { type: "weekly" };
     }
-  | { type: "turn_canceled"; provider: AgentProvider; reason: string; turnId?: string }
+  | {
+      type: "turn_canceled";
+      provider: AgentProvider;
+      reason: string;
+      turnId?: string;
+      nextTurnPending?: boolean;
+    }
   | {
       type: "timeline";
       item: AgentTimelineItem;
       provider: AgentProvider;
       turnId?: string;
       timestamp?: string;
+      turnMetrics?: AgentMetric[];
+      /** A full native reply for reconciliation against already committed text. */
+      completeNativeReply?: true;
     }
   | {
       type: "permission_requested";
@@ -527,7 +556,6 @@ export type AgentStreamEvent =
       provider: AgentProvider;
       /** The usage source whose report the windows belong to. */
       sourceId: string;
-      /** Empty when the provider saw usage move but not by how much: the report is refetched. */
       windows: import("@getpaseo/plugin/server/usage").UsageWindow[];
       balances?: import("@getpaseo/plugin/server/usage").UsageBalance[];
       planLabel?: string;
@@ -553,6 +581,7 @@ export interface AgentPermissionRequest {
   id: string;
   provider: AgentProvider;
   name: string;
+  mcp?: McpToolIdentity;
   kind: AgentPermissionRequestKind;
   title?: string;
   description?: string;
@@ -657,8 +686,32 @@ export interface ImportProviderSessionContext {
 export interface ImportedTimelineEntry {
   item: AgentTimelineItem;
   timestamp?: string;
+  providerTurnId?: string;
   /** Set on the last entry of a turn the provider reported stats for. */
   turnMetrics?: AgentMetric[];
+}
+
+export interface ImportedProviderSubagentHistory {
+  descriptor: Extract<
+    import("./provider-subagents/store.js").ProviderSubagentInputEvent,
+    { type: "upsert" }
+  >;
+  entries: readonly ImportedTimelineEntry[];
+  olderHistoryCursor?: string;
+}
+
+export interface OlderProviderHistoryPage {
+  entries: ImportedTimelineEntry[];
+  nextCursor: string | null;
+  reconcileChildReplies?: boolean;
+  legacyChildSpawns?: readonly { childId: string; callId: string }[];
+  legacyChildSpawnsCommitted?(
+    children: readonly import("./provider-subagents/store.js").ProviderSubagentDescriptor[],
+  ): void;
+  children?: readonly ImportedProviderSubagentHistory[];
+  /** Release live events buffered for a child after its saved history has committed. */
+  childHistoryCommitted?(subagentId: string, seeded?: boolean): Promise<void>;
+  releaseUncommittedChildSeeds?(): void;
 }
 
 export interface ImportedProviderSession {
@@ -668,6 +721,60 @@ export interface ImportedProviderSession {
   timeline: ImportedTimelineEntry[];
   sessionMetrics?: AgentMetric[];
   providerSubagentEvents?: Extract<AgentStreamEvent, { type: "provider_subagent" }>[];
+}
+
+/**
+ * What a conversation rewind removed from the provider session. `at_target`: the target prompt and
+ * everything after it. `after`: the provider kept history through the prompt `retainedMessageId`
+ * only (null: it kept nothing), which can cut earlier than the target.
+ */
+export type ConversationRewindCut =
+  | { kind: "at_target" }
+  | { kind: "after"; retainedMessageId: string | null };
+
+/**
+ * How a conversation rewind the provider finished ended: a cut, or `unreported` when the provider
+ * finished without saying what it removed. Paseo then judges it from the prompts a resumed
+ * session's `streamHistory` replays.
+ */
+export type ConversationRewindResult = ConversationRewindCut | { kind: "unreported" };
+
+/** The provider conversation is known to be unchanged; the rewind can be abandoned. */
+export class RewindNotAppliedError extends Error {
+  constructor(message: string, options?: { cause?: unknown }) {
+    super(message, options);
+    this.name = "RewindNotAppliedError";
+  }
+
+  /** Marks a failure that happened before the provider conversation could change. */
+  static from(error: unknown): RewindNotAppliedError {
+    if (error instanceof RewindNotAppliedError) return error;
+    return new RewindNotAppliedError(error instanceof Error ? error.message : String(error), {
+      cause: error,
+    });
+  }
+}
+
+/**
+ * The provider applied the rewind with a known cut, then failed while refreshing its local
+ * session state. Paseo commits the confirmed cut and lets Reload reopen the session.
+ */
+export class RewindAppliedError extends Error {
+  constructor(
+    readonly cut: ConversationRewindCut,
+    message: string,
+    options?: { cause?: unknown },
+  ) {
+    super(message, options);
+    this.name = "RewindAppliedError";
+  }
+
+  static from(cut: ConversationRewindCut, error: unknown): RewindAppliedError {
+    if (error instanceof RewindAppliedError) return error;
+    return new RewindAppliedError(cut, error instanceof Error ? error.message : String(error), {
+      cause: error,
+    });
+  }
 }
 
 export interface AgentSessionConfig {
@@ -710,6 +817,11 @@ export interface AgentLaunchContext {
   /** Spawn the harness as `[...wrap, command, ...args]`. Selected by a plugin hook; never persisted. */
   wrap?: readonly [string, ...string[]];
   /**
+   * Runtime-only permission for project-controlled Pi resources. This must be
+   * derived from the owning workspace, never persisted in AgentSessionConfig.
+   */
+  approveProjectResources?: boolean;
+  /**
    * Runtime-only internal Paseo tools. This must never be persisted into
    * AgentSessionConfig; providers may adapt it to their native tool surface.
    */
@@ -738,6 +850,10 @@ export interface AgentResumeSessionOptions {
   purpose?: AgentResumePurpose;
   /** Skip provider history when Paseo already has the durable timeline. */
   loadHistory?: boolean;
+  /** Owned child identities for an interactive resume that skips transcript replay. */
+  ownedChildren?: readonly ProviderSubagentDescriptor[];
+  /** Identifies an already owned native root reply without loading provider history. */
+  hasSavedRootReply?: (messageId: string) => Promise<boolean>;
   /** Allow deferral only after the provider confirms native inactivity. */
   deferNativeResume?: boolean;
   /** See AgentCreateSessionOptions.configuredModelIds. */
@@ -798,11 +914,24 @@ export interface AgentSession {
   steerActiveTurn?(prompt: AgentPromptInput, options: SteerActiveTurnOptions): Promise<SteerResult>;
   subscribe(callback: (event: AgentStreamEvent) => void): () => void;
   streamHistory(): AsyncGenerator<AgentStreamEvent>;
+  streamHistoryForReconciliation?(): AsyncGenerator<AgentStreamEvent>;
+  /** Read prompt pages newest first, with prompts ordered within each page and no live replay. */
+  readHistoryPromptPages?(visitPage: (items: readonly AgentTimelineItem[]) => void): Promise<void>;
   /** Saved child history preceding live events in this session; null when already streamed. */
   getProviderSubagentHistory?(subagentId: string): Promise<ImportedTimelineEntry[] | null>;
   /** Older saved rows are read only when requested, from the native history cursor. */
   hasOlderHistory?(subagentId?: string): boolean;
   loadOlderHistory?(subagentId?: string): Promise<ImportedTimelineEntry[]>;
+  captureOlderHistoryCursor?(subagentId?: string): string | undefined;
+  readOlderHistoryPage?(
+    cursor: string,
+    subagentId?: string,
+    knownChildCalls?: ReadonlyMap<string, string | null>,
+    /** The root cursor belongs to this agent's committed timeline, possibly before a rewind. */
+    options?: { ownedSource?: boolean; entriesOnly?: boolean },
+  ): Promise<OlderProviderHistoryPage>;
+  /** The provider prompt immediately before the native turn containing the rewind target. */
+  findRewindPredecessor?(messageId: string): Promise<string | null>;
   getRuntimeInfo(): Promise<AgentRuntimeInfo>;
   /** Return the provider turn rejoined during session resume, if one is still running. */
   getActiveTurnId?(): string | null;
@@ -824,6 +953,8 @@ export interface AgentSession {
    * still uncertain.
    */
   interrupt(): Promise<void>;
+  /** Forcibly terminate an unresponsive runtime when a graceful interrupt does not settle. */
+  forceInterrupt?(): Promise<void>;
   /** Stop one currently owned background item and wait for provider confirmation. */
   stopBackgroundWork?(id: string): Promise<void>;
   /** True only when releasing this runtime loses no background work or pending replies.
@@ -856,9 +987,17 @@ export interface AgentSession {
    * ended, so the stored options still match what runs.
    */
   applyOptions?(options: ProviderOptions): Promise<Record<string, unknown> | void>;
-  revertConversation?(input: { messageId: string }): Promise<void>;
+  /**
+   * Rewinds the provider conversation to before the prompt `messageId`. Resolves with what the
+   * provider actually removed; `void` means exactly the target and everything after it. Rejects
+   * with `RewindNotAppliedError` only when the conversation is known to be unchanged; any other
+   * rejection leaves the outcome unknown, and Paseo judges it later from the prompts `streamHistory`
+   * replays once the session is resumed.
+   */
+  revertConversation?(input: { messageId: string }): Promise<ConversationRewindResult | void>;
   revertFiles?(input: { messageId: string }): Promise<void>;
-  revertBoth?(input: { messageId: string }): Promise<void>;
+  /** `revertConversation` plus file changes, with the same outcome contract. */
+  revertBoth?(input: { messageId: string }): Promise<ConversationRewindResult | void>;
   /**
    * Out-of-band prompt handler. When non-null, the manager runs the returned
    * handler instead of allocating a turn. The handler emits stream events
@@ -948,6 +1087,9 @@ export type AgentClientAvailability =
   | { status: "error"; message: string };
 
 export interface AgentClient {
+  /** Internal identity of a native session store shared across provider profiles. */
+  nativeSessionStoreKey?(): string;
+
   resolveUsageLaunch?(): Promise<
     import("@getpaseo/plugin/server/provider").ProviderLaunch | undefined
   >;
@@ -1011,6 +1153,11 @@ export interface AgentClient {
   listControls?(config: AgentSessionConfig): Promise<AgentDraftControls>;
   /** Effective options: provider defaults from `config.json` deep-merged with the agent's own. */
   effectiveOptions?(own: ProviderOptions | undefined): ProviderOptions;
+  /**
+   * Capabilities for a session opened with these provider options (defaults already merged in).
+   * Providers whose session capabilities depend on `providerOptions` implement this; others use `capabilities`.
+   */
+  resolveCapabilities?(providerOptions: ProviderOptions | undefined): AgentCapabilityFlags;
   listImportableSessions?(
     options?: ListImportableSessionsOptions,
   ): Promise<ImportableProviderSession[]>;

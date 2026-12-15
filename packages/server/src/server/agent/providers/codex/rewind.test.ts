@@ -7,6 +7,7 @@ import type {
   CodexThreadRollbackResponse,
 } from "./app-server-transport.js";
 import {
+  type CodexUserMessageTurn,
   type CodexUserMessageTurnIndex,
   type CodexRewindClient,
   revertCodexConversation,
@@ -15,6 +16,8 @@ import {
 class FakeCodex implements CodexRewindClient {
   readonly recordedForks: CodexThreadForkParams[] = [];
   readonly recordedRollbacks: CodexThreadRollbackParams[] = [];
+
+  constructor(private readonly retained: readonly string[] = []) {}
 
   async forkThread(params: CodexThreadForkParams): Promise<CodexThreadForkResponse> {
     this.recordedForks.push(params);
@@ -46,7 +49,7 @@ class FakeCodex implements CodexRewindClient {
         id: params.threadId,
         sessionId: "forked-session",
         forkedFromId: "source-thread",
-        turns: [],
+        turns: [{ items: this.retained.map((id) => ({ type: "userMessage", id })) }],
       },
     };
   }
@@ -74,6 +77,15 @@ class CodexMessageTurns implements CodexUserMessageTurnIndex {
 
   count(): number {
     return this.indexesByMessageId.size;
+  }
+
+  list(): CodexUserMessageTurn[] {
+    return [...this.indexesByMessageId]
+      .sort(([, left], [, right]) => left - right)
+      .map(([messageId]) => ({
+        messageId,
+        turnId: this.turnIdsByMessageId.get(messageId) ?? null,
+      }));
   }
 }
 
@@ -117,7 +129,7 @@ describe("Codex Rewind", () => {
   });
 
   test("rewinds the conversation using native user message ids hydrated from app-server history", async () => {
-    const codex = new FakeCodex();
+    const codex = new FakeCodex(["codex-first"]);
     const userMessageTurns = new CodexMessageTurns(
       new Map([
         ["codex-first", 0],
@@ -140,6 +152,51 @@ describe("Codex Rewind", () => {
 
     expect(codex.recordedRollbacks).toEqual([{ threadId: "forked-thread", numTurns: 2 }]);
     expect(reboundThreadId).toBe("forked-thread");
+  });
+
+  test("verifies the legacy boundary when multiple instructions share a turn", async () => {
+    const codex = new FakeCodex(["kept"]);
+    const userMessageTurns = new CodexMessageTurns(
+      new Map([
+        ["kept", 0],
+        ["initial", 1],
+        ["steer", 2],
+      ]),
+      new Map([
+        ["kept", "first"],
+        ["initial", "second"],
+        ["steer", "second"],
+      ]),
+    );
+    const rebound: string[] = [];
+    await expect(
+      revertCodexConversation({
+        client: codex,
+        threadId: "source-thread",
+        messageId: "steer",
+        userMessageTurns,
+        threadRollbackAvailable: true,
+        setThreadId: (id) => {
+          rebound.push(id);
+        },
+      }),
+    ).resolves.toEqual({ kind: "after", retainedMessageId: "kept" });
+    expect(codex.recordedRollbacks).toEqual([{ threadId: "forked-thread", numTurns: 2 }]);
+    expect(rebound).toEqual(["forked-thread"]);
+    rebound.length = 0;
+    await expect(
+      revertCodexConversation({
+        client: new FakeCodex(["initial"]),
+        threadId: "source-thread",
+        messageId: "steer",
+        userMessageTurns,
+        threadRollbackAvailable: true,
+        setThreadId: (id) => {
+          rebound.push(id);
+        },
+      }),
+    ).rejects.toThrow();
+    expect(rebound).toEqual([]);
   });
 
   test("rewinds a paginated conversation with one bounded fork and no rollback", async () => {

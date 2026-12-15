@@ -25,8 +25,17 @@ const DELIVERED_PROMPT_TOOL_NAMES: ReadonlySet<string> = new Set([
 export function isTimelineTurnTrigger(item: { type: string; name?: string }): boolean {
   return (
     item.type === "user_message" ||
+    item.type === "provider_switch" ||
     (item.type === "tool_call" &&
       item.name !== undefined &&
       DELIVERED_PROMPT_TOOL_NAMES.has(item.name))
   );
+}
+
+/**
+ * Providers read a command from the raw start of the prompt: a slash and a name with no
+ * second slash in it. A path such as `/tmp/build.log` is plain text.
+ */
+export function isLeadingSlashCommand(text: string): boolean {
+  return /^\/[^\s/]+(\s|$)/.test(text.trim());
 }

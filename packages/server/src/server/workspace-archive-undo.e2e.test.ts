@@ -1,5 +1,6 @@
 import { pauseWorkspaceArchive } from "./test-utils/pause-workspace-archive.js";
 import { DaemonClient } from "./test-utils/daemon-client.js";
+import { CLIENT_CAPS } from "@getpaseo/protocol/client-capabilities";
 import { execFileSync } from "node:child_process";
 import { existsSync, mkdtempSync, rmSync, writeFileSync, renameSync, mkdirSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -8,6 +9,8 @@ import { afterEach, beforeEach, expect, test, vi } from "vitest";
 
 import { getFullAccessConfig } from "./daemon-e2e/agent-configs.js";
 import { createDaemonTestContext, type DaemonTestContext } from "./test-utils/index.js";
+import { FileBackedWorkspaceRegistry } from "./workspace-registry.js";
+import { WorkspaceArchiveOperations } from "./workspace-archive-operations.js";
 
 // Undo of a workspace archive through the daemon, including in-flight cancellation.
 
@@ -308,6 +311,150 @@ test.skipIf(process.platform === "win32")(
   60000,
 );
 
+test.each(["exact", "legacy", "empty"] as const)(
+  "Undo after workspace archive restores only its cohort (%s)",
+  async (cohort) => {
+    const { repoDir } = createRepo();
+    const { workspaceId, directory, agentId } = await createWorktreeWorkspaceWithAgent(
+      repoDir,
+      "undo-joins-restore",
+    );
+    const independent = await ctx.client.createAgent({
+      ...getFullAccessConfig("codex"),
+      cwd: directory,
+      workspaceId,
+      title: "Already archived",
+    });
+    const empty = cohort === "empty";
+    const agentManager = ctx.daemon.daemon.agentManager;
+    const recent = new Date(Date.now() - 1000).toISOString();
+    await agentManager.archiveAgent(independent.id, empty ? recent : "2020-01-01T00:00:00.000Z");
+    if (empty) await agentManager.archiveAgent(agentId, recent);
+
+    const archive = FileBackedWorkspaceRegistry.prototype.archive;
+    const legacy =
+      cohort === "legacy"
+        ? vi
+            .spyOn(FileBackedWorkspaceRegistry.prototype, "archive")
+            .mockImplementation(
+              async function (this: FileBackedWorkspaceRegistry, id, stamp, context) {
+                return archive.call(
+                  this,
+                  id,
+                  stamp,
+                  id === workspaceId ? { ...context, archiveCohortKnown: undefined } : context,
+                );
+              },
+            )
+        : undefined;
+    const archived = await ctx.client
+      .archiveWorkspace(workspaceId)
+      .finally(() => legacy?.mockRestore());
+    if (cohort === "legacy") {
+      const stamp = new Date(Date.parse(archived.archivedAt!) - 1000).toISOString();
+      await agentManager.archiveSnapshot(agentId, stamp);
+    }
+    const otherClient = new DaemonClient({ url: `ws://127.0.0.1:${ctx.daemon.port}/ws` });
+    await otherClient.connect();
+    const committed = Promise.withResolvers<void>();
+    const restoreMayFinish = Promise.withResolvers<void>();
+    const registry = FileBackedWorkspaceRegistry.prototype;
+    const upsert = registry.upsert;
+    const pause = vi.spyOn(registry, "upsert").mockImplementation(async function (
+      this: FileBackedWorkspaceRegistry,
+      ...args
+    ) {
+      await upsert.apply(this, args);
+      const [record] = args;
+      if (record.workspaceId === workspaceId && !record.archivedAt) {
+        committed.resolve();
+        await restoreMayFinish.promise;
+      }
+    });
+    const undoLane = vi.spyOn(WorkspaceArchiveOperations.prototype, "undo");
+    const restore = ctx.client.restoreWorkspace(workspaceId);
+    let undo: Promise<unknown> | undefined;
+    try {
+      await committed.promise;
+      expect(await isAgentArchived(agentId)).toBe(true);
+      undo = otherClient.undoWorkspaceArchive(workspaceId);
+      await vi.waitFor(() => expect(undoLane).toHaveBeenCalledOnce());
+      restoreMayFinish.resolve();
+      await Promise.all([restore, undo]);
+      expect(await isAgentArchived(agentId)).toBe(empty);
+      expect(await isAgentArchived(independent.id)).toBe(true);
+    } finally {
+      restoreMayFinish.resolve();
+      await Promise.allSettled([restore, undo]);
+      pause.mockRestore();
+      undoLane.mockRestore();
+      await otherClient.close();
+    }
+  },
+  60000,
+);
+
+test("canceling a modern archive after the workspace record commits leaves already archived chats closed", async () => {
+  const { repoDir } = createRepo();
+  const { workspaceId, agentId } = await createWorktreeWorkspaceWithAgent(
+    repoDir,
+    "canceled-exact-cohort",
+  );
+  await ctx.daemon.daemon.agentManager.archiveAgent(
+    agentId,
+    new Date(Date.now() - 1000).toISOString(),
+  );
+  const gate = pauseWorkspaceArchive();
+  const archive = ctx.client.archiveWorkspace(workspaceId);
+  let undo: Promise<unknown> | undefined;
+  try {
+    await gate.started;
+    undo = ctx.client.undoWorkspaceArchive(workspaceId);
+    await gate.waitForUndo();
+    gate.release();
+    expect(await archive).toMatchObject({ canceled: true });
+    await undo;
+    expect(await isWorkspaceActive(workspaceId)).toBe(true);
+    expect(await isAgentArchived(agentId)).toBe(true);
+  } finally {
+    gate.release();
+    await Promise.allSettled([archive, undo]);
+  }
+}, 60000);
+
+test("workspace-only archive requests share their lane with or without force", async () => {
+  const { repoDir } = createRepo();
+  const { workspaceId, directory } = await createWorktreeWorkspaceWithAgent(
+    repoDir,
+    "same-workspace-archive",
+  );
+  const otherClient = new DaemonClient({ url: `ws://127.0.0.1:${ctx.daemon.port}/ws` });
+  await otherClient.connect();
+  const lane = vi.spyOn(WorkspaceArchiveOperations.prototype, "archive");
+  const gate = pauseWorkspaceArchive();
+  const first = ctx.client.archiveWorkspace(workspaceId);
+  let duplicate: ReturnType<typeof otherClient.archiveWorkspace> | undefined;
+  try {
+    await gate.started;
+    duplicate = otherClient.archiveWorkspace(workspaceId, undefined, { force: true });
+    await vi.waitFor(() => expect(lane).toHaveBeenCalledTimes(2));
+    gate.release();
+    const [regular, forced] = await Promise.all([first, duplicate]);
+    expect(regular).toMatchObject({ error: null, removedDirectory: false });
+    expect(forced).toMatchObject({
+      error: null,
+      removedDirectory: false,
+      archivedAt: regular.archivedAt,
+    });
+    expect(existsSync(directory)).toBe(true);
+  } finally {
+    gate.release();
+    await Promise.allSettled([first, duplicate]);
+    lane.mockRestore();
+    await otherClient.close();
+  }
+}, 60000);
+
 test("an undo on a workspace that was never archived leaves it as it was", async () => {
   const repo = createRepo();
   const { workspaceId, directory, agentId } = await createWorktreeWorkspaceWithAgent(
@@ -325,7 +472,7 @@ test("an undo on a workspace that was never archived leaves it as it was", async
 }, 60000);
 
 test.each(["restore", "undo", "reopen", "refresh", "legacy"] as const)(
-  "%s after a daemon restart returns the archive's agents and leaves earlier closed agents archived",
+  "%s after a daemon restart restores the workspace and preserves independent agent archives",
   async (route) => {
     const artifacts = path.resolve(import.meta.dirname, "../../../../.artifacts");
     mkdirSync(artifacts, { recursive: true });
@@ -396,15 +543,15 @@ test.each(["restore", "undo", "reopen", "refresh", "legacy"] as const)(
       }
     }
     expect(await isWorkspaceActive(workspaceId)).toBe(true);
-    expect(await isAgentArchived(a.id)).toBe(false);
-    expect(await isAgentArchived(b.id)).toBe(false);
+    expect(await isAgentArchived(a.id)).toBe(route !== "undo" && route !== "refresh");
+    expect(await isAgentArchived(b.id)).toBe(route !== "undo");
     expect(await isAgentArchived(c.id)).toBe(true);
   },
   60000,
 );
 
 test.skipIf(process.platform === "win32")(
-  "a failed worktree restore leaves every agent archived until retry succeeds",
+  "a failed worktree restore leaves agents archived through the successful retry",
   async () => {
     const repo = createRepo();
     const { workspaceId, directory, agentId } = await createWorktreeWorkspaceWithAgent(
@@ -424,12 +571,14 @@ test.skipIf(process.platform === "win32")(
     }
     await ctx.client.restoreWorkspace(workspaceId);
     expect(await isWorkspaceActive(workspaceId)).toBe(true);
+    expect(await isAgentArchived(agentId)).toBe(true);
+    await ctx.client.refreshAgent(agentId);
     expect(await isAgentArchived(agentId)).toBe(false);
   },
   60000,
 );
 
-test("restoring an archived workspace and project delivers all agent upserts before workspace upsert without removals", async () => {
+test("undoing a completed workspace archive delivers agent upserts before the workspace upsert", async () => {
   const tempRoot = mkdtempSync(path.join(tmpdir(), "paseo-atomic-restore-"));
   const repoDir = path.join(tempRoot, "multi-agent-atomic-restore");
   mkdirSync(repoDir, { recursive: true });
@@ -502,7 +651,7 @@ test("restoring an archived workspace and project delivers all agent upserts bef
     await observer.fetchWorkspaces({ subscribe: {} });
     events.length = 0;
 
-    await ctx.client.restoreWorkspace(workspaceId);
+    await ctx.client.undoWorkspaceArchive(workspaceId);
     // Wait for observer to receive the workspace upsert.
     await vi.waitFor(() => {
       expect(events).toContain(`workspace:upsert:${workspaceId}`);
@@ -611,3 +760,51 @@ test.skipIf(process.platform === "win32")(
   },
   60000,
 );
+
+test("archiving and restoring a projectless managed workspace keeps its directory intact", async () => {
+  const client = new DaemonClient({
+    url: `ws://127.0.0.1:${ctx.daemon.port}/ws`,
+    capabilities: { [CLIENT_CAPS.projectlessWorkspaces]: true },
+  });
+  await client.connect();
+  try {
+    const created = await client.createWorkspace({
+      source: { kind: "managed_directory" },
+      title: "Standalone restore",
+    });
+    const workspace = created.workspace!;
+    expect(workspace.projectId).toBeNull();
+    expect(existsSync(workspace.workspaceDirectory)).toBe(true);
+
+    const agent = await client.createAgent({
+      ...getFullAccessConfig("codex"),
+      cwd: workspace.workspaceDirectory,
+      workspaceId: workspace.id,
+      title: "Standalone agent",
+    });
+
+    await client.archiveWorkspace(workspace.id);
+    expect(
+      (await client.fetchWorkspaces()).entries.some((entry) => entry.id === workspace.id),
+    ).toBe(false);
+    expect(
+      (await client.fetchAgents({ filter: { includeArchived: true } })).entries.find(
+        (entry) => entry.agent.id === agent.id,
+      )?.agent.archivedAt,
+    ).toEqual(expect.any(String));
+    // Legacy client without projectlessWorkspaces capability still omits it.
+    expect(await isWorkspaceActive(workspace.id)).toBe(false);
+    expect(existsSync(workspace.workspaceDirectory)).toBe(true);
+
+    await client.restoreWorkspace(workspace.id);
+    expect(
+      (await client.fetchWorkspaces()).entries.some((entry) => entry.id === workspace.id),
+    ).toBe(true);
+    expect((await client.fetchAgent(agent.id))?.agent?.archivedAt).toEqual(expect.any(String));
+    await client.refreshAgent(agent.id);
+    expect((await client.fetchAgent(agent.id))?.agent?.archivedAt).toBeNull();
+    expect(existsSync(workspace.workspaceDirectory)).toBe(true);
+  } finally {
+    await client.close();
+  }
+}, 60000);
