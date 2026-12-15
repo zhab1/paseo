@@ -14,6 +14,7 @@ import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { afterEach, beforeEach, expect, test } from "vitest";
 
+import { shortenHomePath } from "../../../cli/src/utils/paths.js";
 import { getFullAccessConfig } from "./daemon-e2e/agent-configs.js";
 import { createWorktree } from "../utils/worktree.js";
 import { readPaseoWorktreeMetadata } from "../utils/worktree-metadata.js";
@@ -26,7 +27,8 @@ import {
 // Model B archive is scoped to a single workspace RECORD (by workspaceId), not
 // to a directory on disk. A directory can back multiple workspaces, so archiving
 // one must never tear down a sibling's agents/terminals, and must never delete a
-// directory another workspace still references. Only a worktree-scoped archive removes an owned checkout.
+// directory another workspace still references. Removal requires an explicit
+// worktree-scoped archive, verified ownership, and a clean checkout unless forced.
 
 let ctx: DaemonTestContext;
 const tempRoots: string[] = [];
@@ -340,7 +342,7 @@ test("changing a worktree base refreshes its diff and persists across restart", 
   const paseoHomeRoot = path.dirname(previous.daemon.paseoHome);
   await previous.client.close();
   await previous.daemon.daemon.stop();
-  tempRoots.push(previous.daemon.staticDir);
+  tempRoots.push(previous.daemon.workDir);
   ctx = await createDaemonTestContext({ paseoHomeRoot });
   expect((await ctx.client.getCheckoutStatus(cwd)).baseRefExact).toBe("refs/heads/release");
 }, 30_000);
@@ -417,6 +419,86 @@ test("an archived workspace keeps its base when a later workspace reuses its pat
   );
 });
 
+test.each([
+  { command: "workspace", mode: "default", force: false },
+  { command: "workspace", mode: "forced", force: true },
+  { command: "worktree", mode: "default", force: false },
+  { command: "worktree", mode: "forced", force: true },
+])("$command archive handles a late untracked file in $mode mode", async ({ command, force }) => {
+  const repoDir = createGitRepo();
+  const sibling = await ctx.client.createWorkspace({
+    source: { kind: "worktree", cwd: repoDir, baseBranch: "main", worktreeSlug: "control" },
+  });
+  if (!sibling.workspace) throw new Error(sibling.error ?? "Failed to create control worktree");
+
+  const created = await ctx.client.createWorkspace({
+    source: { kind: "worktree", cwd: repoDir, baseBranch: "main", worktreeSlug: "late-file" },
+  });
+  const workspace = created.workspace;
+  if (!workspace) throw new Error(created.error ?? "Failed to create worktree workspace");
+
+  const cwd = workspace.workspaceDirectory;
+  const status = () =>
+    execFileSync("git", ["status", "--porcelain", "--untracked-files=all"], { cwd }).toString();
+  expect(status()).toBe("");
+  const lateFile = path.join(cwd, "late-untracked.txt");
+  writeFileSync(lateFile, "disposable fixture\n");
+  expect(status()).toBe("?? late-untracked.txt\n");
+
+  const target = command === "workspace" ? workspace.id : path.basename(cwd);
+  const archived = JSON.parse(
+    await runCli([command, "archive", target, "--json", ...(force ? ["--force"] : [])], repoDir),
+  );
+  expect(archived.status).toBe("archived");
+  expect(await activeWorkspaceIds()).not.toContain(workspace.id);
+  expect(await activeWorkspaceIds()).toContain(sibling.workspace.id);
+  expect(existsSync(sibling.workspace.workspaceDirectory)).toBe(true);
+  const removed = command === "worktree" && force;
+  expect(existsSync(lateFile)).toBe(!removed);
+  expect(archived.removedDirectory).toBe(removed);
+  if (!removed) expect(readFileSync(lateFile, "utf8")).toBe("disposable fixture\n");
+  if (command === "worktree" && !force) {
+    expect(archived.directoryLeftBehind).toEqual({
+      path: cwd,
+      reason: "The worktree has uncommitted changes.",
+    });
+  } else {
+    expect(archived.directoryLeftBehind).toBeUndefined();
+  }
+});
+
+test("worktree archive by absolute path keeps an orphaned directory until forced", async () => {
+  const repoDir = createGitRepo();
+  const { workspace, error } = await ctx.client.createWorkspace({
+    source: { kind: "worktree", cwd: repoDir, baseBranch: "main", worktreeSlug: "orphaned" },
+  });
+  if (!workspace) throw new Error(error ?? "Failed to create worktree workspace");
+
+  const cwd = workspace.workspaceDirectory;
+  const gitDir = execFileSync("git", ["rev-parse", "--absolute-git-dir"], { cwd })
+    .toString()
+    .trim();
+  rmSync(gitDir, { recursive: true, force: true });
+
+  const archive = ["worktree", "archive", cwd, "--json"];
+  expect(JSON.parse(await runCli(archive, repoDir))).toMatchObject({
+    status: "archived",
+    removedDirectory: false,
+    directoryLeftBehind: {
+      path: cwd,
+      reason: "Git could not check the worktree for uncommitted changes.",
+    },
+  });
+  expect(await activeWorkspaceIds()).not.toContain(workspace.id);
+  expect(existsSync(cwd)).toBe(true);
+
+  expect(JSON.parse(await runCli([...archive, "--force"], repoDir))).toMatchObject({
+    status: "archived",
+    removedDirectory: true,
+  });
+  expect(existsSync(cwd)).toBe(false);
+});
+
 test.each(["worktree", "workspace"] as const)(
   "%s archive immediately reflects the surviving checkouts in a warm CLI listing",
   async (command) => {
@@ -436,7 +518,7 @@ test.each(["worktree", "workspace"] as const)(
     const worktreePath = workspace.workspaceDirectory;
     const name = path.basename(worktreePath);
     const before = JSON.parse(await runCli(["worktree", "ls", "--json"], repoDir));
-    expect(before).toEqual([expect.objectContaining({ name, cwd: worktreePath })]);
+    expect(before).toEqual([expect.objectContaining({ name, cwd: shortenHomePath(worktreePath) })]);
 
     await runCli(
       [command, "archive", command === "worktree" ? name : workspace.id, "--json"],
@@ -480,7 +562,7 @@ test("archiving an unregistered worktree in a bare repo clears the main checkout
   expect(await activeWorkspaceIds()).toEqual(new Set());
   const name = path.basename(worktreePath);
   const before = JSON.parse(await runCli(["worktree", "ls", "--json"], mainCheckout));
-  expect(before).toEqual([expect.objectContaining({ name, cwd: worktreePath })]);
+  expect(before).toEqual([expect.objectContaining({ name, cwd: shortenHomePath(worktreePath) })]);
 
   await runCli(["worktree", "archive", name, "--json"], mainCheckout);
   expect(existsSync(worktreePath)).toBe(false);
@@ -587,16 +669,22 @@ test.skipIf(process.platform === "win32")(
 
     try {
       await expect.poll(() => existsSync(setupStartedPath), { timeout: 10000 }).toBe(true);
+      const retainedFile = path.join(workspace.workspaceDirectory, "keep-checkout.txt");
+      writeFileSync(retainedFile, "keep this file\n");
 
       const archive = await ctx.client.archiveWorkspace(workspace.id);
       const retry = await ctx.client.archiveWorkspace(workspace.id);
 
-      expect({ archiveError: archive.error, retryError: retry.error }).toEqual({
-        archiveError: null,
-        retryError: null,
-      });
+      for (const response of [archive, retry]) {
+        expect(response).toMatchObject({
+          error: null,
+          removedDirectory: false,
+        });
+        expect(response.directoryLeftBehind).toBeUndefined();
+      }
       expect((await activeWorkspaceIds()).has(workspace.id)).toBe(false);
       expect(existsSync(workspace.workspaceDirectory)).toBe(true);
+      expect(readFileSync(retainedFile, "utf8")).toBe("keep this file\n");
     } finally {
       writeFileSync(stopSetupPath, "stop\n");
     }
@@ -758,7 +846,7 @@ test.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
       if (existsSync(directory)) chmodSync(directory, originalMode);
     }
 
-    const retry = await ctx.client.archiveWorkspace(workspace.id);
+    const retry = await ctx.client.archiveWorkspace(workspace.id, undefined, { force: true });
 
     expect(retry.error).toBeNull();
     expect(existsSync(directory)).toBe(true);

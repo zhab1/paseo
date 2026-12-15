@@ -51,9 +51,6 @@ export interface CreatePaseoWorktreeResult {
 
 export type CreatePaseoWorktreeFn = (
   input: CreatePaseoWorktreeInput,
-  options?: {
-    resolveDefaultBranch?: (repoRoot: string) => Promise<string>;
-  },
 ) => Promise<CreatePaseoWorktreeResult>;
 
 export interface AttemptFirstAgentBranchAutoNameResult {
@@ -85,6 +82,7 @@ async function createPaseoWorktreeWithPriority(
 ): Promise<CreatePaseoWorktreeResult> {
   const workspaceCwdPlan = await planWorkspaceCwdForWorktree(input.cwd, deps.workspaceGitService);
   const createdWorktree = await createWorktreeCore(input, deps);
+  let workspaceCommitted = false;
   try {
     if (createdWorktree.created) {
       await deps.lifecycle?.wait("worktree.create.after", {
@@ -92,6 +90,7 @@ async function createPaseoWorktreeWithPriority(
           path: createdWorktree.worktree.worktreePath,
           branch: createdWorktree.worktree.branchName,
           sourceCheckout: workspaceCwdPlan.sourceCheckout,
+          untrusted: Boolean(createdWorktree.untrustedSource),
         },
       });
     }
@@ -126,6 +125,9 @@ async function createPaseoWorktreeWithPriority(
       background: input.background,
       callerWorkspaceId: input.callerWorkspaceId,
       untrustedSource: createdWorktree.untrustedSource,
+      onWorkspaceCommitted: () => {
+        workspaceCommitted = true;
+      },
     });
 
     deps.github.invalidate({ cwd: createdWorktree.worktree.worktreePath });
@@ -138,7 +140,7 @@ async function createPaseoWorktreeWithPriority(
       created: createdWorktree.created,
     };
   } catch (error) {
-    if (!createdWorktree.created) {
+    if (!createdWorktree.created || workspaceCommitted) {
       throw error;
     }
     return rollbackCreatedPaseoWorktree(

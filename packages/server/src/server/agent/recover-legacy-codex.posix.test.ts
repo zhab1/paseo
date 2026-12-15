@@ -227,10 +227,10 @@ describe.skipIf(process.platform !== "linux")("legacy Codex handle recovery", ()
       expect(agent.id).toBe(agentId);
       expect(agent.workspaceId).toBe("original-workspace");
       expect(resumed).toEqual([threadId]);
-      const newest = await manager.fetchTimelinePage(agentId, { direction: "tail", limit: 200 });
+      const newest = await manager.fetchTimeline(agentId, { direction: "tail", limit: 200 });
       expect(newest.rows.at(-1)?.item).toMatchObject({ text: "Saved message 204" });
       expect(newest.hasOlder).toBe(true);
-      const older = await manager.fetchTimelinePage(agentId, {
+      const older = await manager.fetchTimeline(agentId, {
         direction: "before",
         cursor: { epoch: newest.epoch, seq: newest.startSeq! },
         limit: 10,

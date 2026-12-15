@@ -5,17 +5,9 @@ Agent chat delivery has two paths:
 1. **Live stream** — `agent_stream` WebSocket messages for immediacy. These may be delta-shaped lifecycle updates.
 2. **Authoritative history** — `fetch_agent_timeline_request` for correctness. This always returns full projected timeline items, never lifecycle deltas.
 
-The daemon caches fetched projected items in a local SQLite file. Each source event advances the stream sequence,
-then replaces the previous tool state or merges into the current text item. Intermediate payloads
-are never retained for history or catch-up. Provider history is the durable transcript authority
-and rebuilds the projection when an agent resumes. Routine appends read only the previous row
-and, for tool/plugin updates, the matching identity. Fetches load only the selected message
-bodies; unfetched history stays with the provider. Full export/search can explicitly request all rows.
-The in-memory projection uses retained sequence indexes for pages and assistant-message anchors
-for timestamp continuity. Fetching a bounded page does not copy or reproject the full timeline.
-
-Pagination bounds each read; fetched projected items reside in the disposable SQLite cache.
-Cumulative text snapshots must be released after their deltas have been consumed.
+Pagination bounds each read, not total resident history. Streaming overhead must remain
+proportional to the retained transcript. Cumulative text snapshots must be released after their
+deltas have been consumed.
 
 The invariants are:
 
@@ -34,41 +26,57 @@ bounded item is used for runtime timeline rows and live stream events. Provider 
 applies the same rule so reopening an agent cannot restore an oversized payload. Fetches apply it
 again to assistant and reasoning rows the projection merges from many chunks.
 
-Codex CLI 0.153.4+ is required for native history paging; older builds must be upgraded.
-Threads still marked `legacy` use native turn pages with one full turn per request because Codex's
-item API requires migrated storage. A large legacy turn can still allocate a large response;
-native migration is required for the 40-item working-set bound. Saved history stays unchanged.
-Codex hydration reads thread metadata and turn summaries without bodies, then fetches at most
-200 native items, newest first, in requests of 40. Scrolling before that window consumes the next
-opaque native cursor and prepends another page. There is no 200-item scrollback cutoff. Each mapped
-tool output is bounded before retention. Deferred child reads stop at their saved completed-turn
-boundary. Original item timestamps, native item-envelope timestamps, and turn timestamps are used
-in that order; restoring timestamps does not scan the rollout file.
+## Owned history
 
-A resumed timeline with older pages starts at sequence `2 ** 40`, leaving room for stable positive
-backward cursors. Codex child timelines reserve those positions from creation, so deferred history
-can be prepended without loading and copying all their live output. Each older page lowers the
-minimum sequence without changing the live tail.
-Config-only session reloads preserve native paging cursors and rewind targets along with the cached
-timeline; a fresh history reload starts a new epoch from the latest native page.
+The daemon owns each agent's history in `AgentTimeline`
+(`packages/server/src/server/agent/timeline/`): one ordered history per agent, with each provider
+child's descriptor and history in a child scope of the same agent. Each source event advances the
+stream sequence, then replaces the previous tool state or merges into the current text item.
+Intermediate payloads are never retained for history or catch-up.
 
-The shared idle collector releases Codex runtimes after 60 seconds idle, checked once a minute.
-The adapter verifies loaded root and child thread status, background terminals and, when enabled,
-active goals, and vetoes collection with active turns, pending requests or approvals. The collector
-also protects pending finish subscriptions and deliveries. An unavailable native safety check keeps
-the runtime attached. The next turn resumes the saved thread through the normal bounded history
-path. A failed idle shutdown blocks a second writer instead of spawning one.
-Stop recovery identifies the active turn from the latest native turn metadata, without fetching
-the full transcript.
+Rewind, reload, and archive preserve the saved transcript. When an older Codex page contains a
+child's original spawn, the daemon anchors the projected child card there and preserves its latest
+state and source sequence coverage. Deleting the agent or a provider removing its own child deletes
+the corresponding history.
 
-Mobile clients retain the fork's inline timestamp presentation. On reconnect, a canonical row
-containing both previously seen and new text is a full replacement and keeps its timestamp;
-only a genuinely separate earlier fragment suppresses a repeated stamp. This does not change
-the official client's Markdown block rendering or pagination protocol.
+- **Rewind** retires a range of rows. They leave the conversation and stay stored, in the same
+  epoch. See [Rewind retires rows](#rewind-retires-rows).
+- **Provider history** is initially imported into an agent that has no history. Ordinary resume
+  uses the stored history. Reload agent and Unarchive compare provider and owned prompt IDs and
+  text in order. A truncated Codex replay must start with a matching suffix of the owned prompts.
+  They then append whole new turns, starting at the next prompt. Existing replies, including
+  partial replies, stay as recorded. If the prompts differ,
+  for example because the provider stored expanded attachment text, the chat stays unchanged and
+  Paseo reports a mismatch. A provider child Paseo already holds, listed or retired, is never imported again.
+- **Archive and reload** keep the history and the provider children. An archived chat reads its
+  persisted pages without a provider. Opening a stored agent that has no provider session to
+  resume starts its first session on the same history.
+- **Delete** removes the agent's history and every child's, retired ones included, before the
+  agent record. If the history cannot be removed, the request fails and the agent stays listed. The
+  user can keep using it and delete it again.
 
-Interactive Codex resume buffers startup events until `AgentManager.registerSession()` finishes
-initializing history and subscribes. Registration drains those events before returning, preserving
-turns that resume or finish during that handoff.
+`epoch` is the stored history's identity, minted once when the history is created.
+
+`AgentTimeline` serializes every operation of one agent, child scopes included, and keeps its
+state in an `AgentTimelineBackend`: the sequence, the rows and retirements, prompt identities, the
+open rewind, and the children. The backend contract suite is `agent-timeline.test.ts`, run over
+`TIMELINE_CONTRACT_BACKENDS` in `timeline/testing.ts`. The daemon uses the SQLite backend in the
+[daemon database](data-model.md#daemon-database). History, retirements, the open rewind, and
+provider children survive a daemon restart in the same epoch, so clients keep their cursors. A
+closed or archived agent reads persisted pages from the database. Scrolling beyond those pages can
+open a passive Codex reader for one bounded history window and close it afterward. The chat stays
+closed or archived. An unavailable native page leaves persisted pages intact. An internal agent,
+such as the one that writes a commit message, keeps its history in a memory backend, which also
+serves tests.
+
+An open rewind is stored with the history. Resuming an agent whose history holds one settles it
+before the agent takes prompts: a recorded provider cut is committed, and an unknown outcome is
+judged from the resumed provider history. When that history proves nothing, the rewind stays open
+and the agent refuses prompts with the unknown-outcome error.
+
+For a saved Codex chat without owned history, the first import reads the latest 200 native items in
+requests of up to 40. When older native history remains, an older-page request adds another bounded
+window without changing the existing epoch or tail. Persisted pages require no provider runtime.
 
 ## Presence is not delivery
 
@@ -181,9 +189,10 @@ is offline and until a reconnected chat's check answers, so an unchanged chat ne
 toast. Returning from background on a socket that stayed connected shows nothing until the check
 answers: the chat stayed subscribed, so a slow answer is no reason to doubt it, and a socket that
 died without closing fails the foreground liveness probe and becomes a reconnect. Updating messages
-appears for a chat that is behind, until the fetch completes, and for an opened chat whose check is
-still unanswered `FRESHNESS_CHECK_QUIET_MS` after it was sent. That delay measures the daemon, so it
-starts at the request: on a cold start the cache read alone can take longer. Socket connectivity
+appears for a chat that is behind, until the fetch completes, and for an opened chat whose check or
+cursorless initial tail catch-up (such as a display-only cache) is still unanswered
+`FRESHNESS_CHECK_QUIET_MS` after the subscribe request was sent. That delay measures the daemon, so
+it starts at the request: on a cold start the cache read alone can take longer. Socket connectivity
 alone cannot certify that the displayed conversation is current. The timeline owner publishes freshness; the view renders it without a toast timer or a
 separate resume workflow.
 
@@ -203,7 +212,12 @@ catch-up: none can run or fail until the host returns, so the running footer sta
 completed footer under messages known to be behind. Surfaces outside the timeline (the sidebar,
 tabs, the composer's stop and send controls) read the true status and never see this state. Live
 delivery needs no hold because `applyStreamEvent` commits queued rows before it applies turn
-liveness.
+liveness. Queued prompts are published as canonical `user_message` rows before `turn_started` and
+before the queue store removes them, and the client commits accepted prompt rows synchronously so
+the prompt enters the transcript and leaves the queue tray in one store write. When a foreground
+turn ends with a replacement or ready queued follow-up already claimed, `turn_completed` (or
+`turn_canceled`) and agent snapshots carry `nextTurnPending: true` so turn liveness stays active
+through drain and turn start and settles to idle as soon as the claim releases.
 
 The draft-create handoff has the same lifetime: the viewed-timeline owner releases it when the sync
 stops owing that chat a catch-up, not when the first authoritative page lands. Releasing it at the
@@ -220,7 +234,7 @@ or retry backoff. This cannot keep a mobile socket alive after the operating sys
   bookkeeping without replacing timeline arrays, preserving an upward-scrolled viewport.
 - When the page overlaps or is adjacent to the local end cursor, only projected items newer than
   that cursor are applied. Already-covered rows are not replayed.
-- A true middle gap, epoch change, or rewind atomically replaces stale canonical history with the
+- A true middle gap or epoch change atomically replaces stale canonical history with the
   latest tail. The replacement reconciles positioned live rows beyond its coverage and unresolved
   local submissions; it never retains two discontiguous canonical ranges.
 
@@ -238,6 +252,24 @@ A plan approval keeps the original proposal's tool-call identity through resolut
 history replay. The pending approval UI can hide that tool from presentation, but the client model
 must retain its position. Creating a new history card on rejection places it after the prompt that
 rejected it; changing steer-event ordering would also put new assistant output before that prompt.
+
+## Rewind retires rows
+
+A conversation rewind commits a retirement `{ seq, retireFromSeq }`: active rows anchored in
+`[retireFromSeq, seq)` leave the conversation, and `seq` is the retirement's own position in the
+sequence. The provider children spawned by retired tool calls, and their descendants, are retired
+in the same commit. They leave the listing, keep their history, and drop late provider events.
+
+Clients learn of a retirement live through `agent.timeline.rewind`, and on pages through
+`retirements`, which lists the retirements whose `seq` lies inside the page's span. The client
+drops the rows it holds in that range; rows without a timeline position are unechoed local sends
+and stay. Retired ranges and the retirement's `seq` count as covered, so forward cursors advance
+through them. Tail, before and prompt-jump pages are served from active rows, so one served before
+a retirement the client already applied is stale and is refetched (`viewed-timeline-sync.ts`).
+
+Clients without `timeline_rewind_operations` cannot drop retired rows. For them the session derives
+a wire epoch that changes with each retirement, so they take the destructive replacement they
+always took on rewind. The shim is tagged `COMPAT(timelineRewindOperations)`.
 
 ## Provider child history
 
@@ -431,7 +463,7 @@ the draft-create handoff is the one boundary that also permits the legacy canoni
 arrived first. Generic reducers and consumers do not reimplement message identity matching.
 
 Ordinary bootstrap, same-epoch reset, and catch-up replacement preserve unmatched locally submitted
-rows because a provider may never echo them. A known epoch change or rewind replaces history and
+rows because a provider may never echo them. A known epoch change replaces history and
 drops acknowledged local rows omitted by the new canonical epoch; every transaction not yet
 acknowledged by the provider, and no other local row, crosses that destructive boundary. A cold
 reset without an existing epoch is destructive because the client has no continuity anchor.
@@ -447,6 +479,7 @@ canonical assistant prefix, it stays in the head lane. No row may be returned in
 
 ## Relevant code
 
+- Server owned history: `packages/server/src/server/agent/timeline/`
 - Server live stream forwarding: `packages/server/src/server/session.ts`
 - App sync planning: `packages/app/src/timeline/timeline-sync-plan.ts`
 - App viewed-agent synchronization: `packages/app/src/timeline/viewed-timeline-sync.ts`

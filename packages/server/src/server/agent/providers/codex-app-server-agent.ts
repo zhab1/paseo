@@ -1,3 +1,4 @@
+import { ASSISTANT_MESSAGE_BOUNDARY_MARKDOWN } from "../assistant-message.js";
 import {
   openCodexHistory,
   readCodexHistoryMetadata,
@@ -6,26 +7,34 @@ import {
   type CodexHistoryCursor,
 } from "./codex/history-reader.js";
 import { readCodexDescendantIds } from "./codex/thread-graph.js";
-import {
-  type CodexHistoryStatus,
-  CodexThreadHistoryTooLargeError,
-} from "./codex/thread-history.js";
+import { type CodexHistoryStatus } from "./codex/thread-history.js";
 import {
   AGENT_TIMELINE_ITEM_LIMIT,
   limitAgentTimelineItemContent,
 } from "../agent-timeline-content.js";
+import { readCodexModelPages } from "./codex-model-pages.js";
 import type { ProviderOptions } from "@getpaseo/protocol/agent-types";
 import { applyProviderOptionsPatch } from "../option-controls.js";
 import { assertChangesAreLive, validateProviderOptions } from "../provider-options.js";
 import { CodexBackgroundInventory } from "./codex/background-inventory.js";
 import { curateAgentActivity } from "../activity-curator.js";
 import {
+  type CodexPromptInput,
+  type CodexSkillPromptBlock,
+  hasCodexSkillMentionCandidate,
+  resolveCodexSkillMentions,
+  type ResolvedCodexSkillMentions,
+} from "./codex/skill-mentions.js";
+import {
   AgentTurnStartCanceledError,
   getAgentStreamEventTurnId,
+  type AgentCreateConfigUnattendedInput,
   type AgentPermissionAction,
   type AgentCapabilityFlags,
   type AgentClient,
   type AgentCreateSessionOptions,
+  type ImportedProviderSubagentHistory,
+  type OlderProviderHistoryPage,
   type AgentOptionControl,
   type AgentLaunchContext,
   type AgentResumeSessionOptions,
@@ -34,10 +43,10 @@ import {
   type McpServerConfig,
   type AgentPersistenceHandle,
   type AgentPermissionRequest,
+  type McpToolIdentity,
   type AgentPermissionResponse,
   type AgentPermissionResult,
   type AgentProviderNotice,
-  type AgentPromptContentBlock,
   type AgentPromptInput,
   type AgentRunOptions,
   type AgentRunResult,
@@ -60,8 +69,12 @@ import {
   type ProviderCatalog,
   type ProviderRefreshContext,
   type ResolveAgentDefaultModeInput,
+  type ConversationRewindCut,
+  type ConversationRewindResult,
+  RewindNotAppliedError,
 } from "../agent-sdk-types.js";
 import { importSessionFromPersistence } from "../provider-session-import.js";
+import { isDefaultAgentCreateConfigUnattended } from "../create-agent-mode.js";
 import { runProviderRefreshActivity } from "../provider-refresh-deadline.js";
 import type { Logger } from "pino";
 
@@ -78,6 +91,7 @@ import { composeAgentSystemPrompt, composeSystemPromptParts } from "../system-pr
 import { CodexInstructionSnapshot } from "./codex/instruction-snapshot.js";
 import { CodexAsyncQuestions, codexAsyncQuestionToTimeline } from "./codex/async-questions.js";
 import {
+  commandExitMessage,
   fileChangesToPreview,
   mapCodexToolCallEnvelope,
   mapCodexToolCallFromThreadItem,
@@ -85,9 +99,11 @@ import {
   normalizeCollabAgentChildStatus,
   splitCodexMcpToolResultImages,
 } from "./codex/tool-call-mapper.js";
+import { mapCodexSleepItem } from "./codex/sleep-item.js";
 import { normalizeCodexFilePath } from "./codex/tool-call-detail-parser.js";
 import {
   buildProviderUsageLaunch,
+  defaultProviderExecutableError,
   checkProviderLaunchAvailable,
   createProviderEnv,
   createProviderEnvSpec,
@@ -113,6 +129,7 @@ import {
 import {
   CODEX_MCP_STARTUP_STATUS_METHOD,
   CodexAppServerClient,
+  CodexAppServerExitError,
   CodexAppServerRpcError,
   parseCodexThreadForkResponse,
   parseCodexThreadRollbackResponse,
@@ -123,7 +140,11 @@ import {
   type CodexAppServerTraceContext,
 } from "./codex/app-server-transport.js";
 import { codexAppServerStartup } from "./codex/app-server-startup.js";
-import { type CodexUserMessageTurnIndex, revertCodexConversation } from "./codex/rewind.js";
+import {
+  type CodexUserMessageTurnIndex,
+  codexTurnStart,
+  revertCodexConversation,
+} from "./codex/rewind.js";
 import {
   materializeProviderImage,
   renderProviderImageOutputAsAssistantMarkdown,
@@ -136,7 +157,6 @@ import {
   buildBinaryDiagnosticRows,
   buildCommandResolutionDiagnosticRows,
   readCommandVersionOutput,
-  resolveBinaryVersion,
 } from "./diagnostic-utils.js";
 import {
   compareWithLatestRelease,
@@ -188,11 +208,11 @@ const TURN_START_TIMEOUT_MS = 90 * 1000;
 const INTERRUPT_TIMEOUT_MS = 30_000;
 // `turn/interrupt` ends a turn but leaves the shell commands it started running.
 // Each terminate is bounded by the first constant. A turn start waits for the
-// interrupted turn's commands to end, at most the interrupt's own bound plus one
-// terminate's and a margin, so it gives up only when a request outlives its timeout.
+// interrupted turn's commands to end before starting the next turn.
 const INTERRUPTED_TURN_TERMINATE_TIMEOUT_MS = 2_000;
-const INTERRUPTED_TURN_CLEANUP_WAIT_MS =
-  INTERRUPT_TIMEOUT_MS + INTERRUPTED_TURN_TERMINATE_TIMEOUT_MS + 500;
+const INTERRUPTED_TURN_CLEANUP_WAIT_MS = INTERRUPTED_TURN_TERMINATE_TIMEOUT_MS + 2_500;
+// Children spawned by Paseo with `detached: true` own their own POSIX process group.
+const ownedProcessGroupChildren = new WeakSet<ChildProcessWithoutNullStreams>();
 // Turns whose commands are remembered; older turns are forgotten first.
 const INTERRUPTED_TURN_TRACKED_TURNS = 16;
 const CODEX_PROVIDER = "codex" as const;
@@ -214,7 +234,6 @@ const CODEX_NON_ORIGINATING_APP_SERVER_CLIENT_INFO = {
   title: "Codex App Server Daemon",
   version: "0.0.0",
 } as const;
-const ASSISTANT_MESSAGE_BOUNDARY_MARKDOWN = "\n\n---\n\n";
 const MAX_PENDING_SUB_AGENT_THREADS = 32;
 const MAX_PENDING_SUB_AGENT_NOTIFICATIONS_PER_THREAD = 128;
 // COMPAT(codexLegacyCollabAgentToolCall): Codex <0.143 emits this shape. Added in
@@ -298,6 +317,7 @@ const CODEX_APP_SERVER_CAPABILITIES: AgentCapabilityFlags = {
   supportsSessionListing: true,
   supportsDynamicModes: false,
   supportsMcpServers: true,
+  supportsAppendSystemPrompt: true,
   supportsReasoningStream: true,
   supportsToolInvocations: true,
   supportsRewindConversation: true,
@@ -585,6 +605,40 @@ interface CodexThreadHistory {
   providerSubagentEvents: AgentStreamEvent[];
 }
 
+interface CodexOlderHistoryRead {
+  ancestorThreadId: string | null;
+  knownChildCalls: ReadonlyMap<string, string | null>;
+  children: ImportedProviderSubagentHistory[];
+  seedIds: Set<string>;
+}
+
+interface SeededAssistantReply {
+  remaining: string;
+  visible: string;
+}
+
+interface PendingOlderSubagentSeed {
+  callId: string;
+  notifications: ParsedCodexNotification[];
+}
+
+function readSeededAssistantCompletion(event: ParsedCodexNotification) {
+  if (
+    event.kind !== "item_completed" ||
+    shouldIgnoreMirroredLifecycleItem(event.source, event.item)
+  )
+    return null;
+  const { id, type, text, delivery } = event.item;
+  if (
+    !id ||
+    normalizeCodexThreadItemType(type) !== "agentMessage" ||
+    delivery === "async" ||
+    typeof text !== "string"
+  )
+    return null;
+  return { id, text };
+}
+
 interface PersistedSubAgentRoute {
   childThreadId: string;
   entry: PersistedTimelineEntry;
@@ -638,7 +692,7 @@ export function codexMicrosoftStoreBinaryCandidates(
     .sort();
 }
 
-export async function findCodexMicrosoftStoreBinary(): Promise<string | null> {
+export async function findCodexMicrosoftStoreBinary(probe = true): Promise<string | null> {
   if (process.platform !== "win32") {
     return null;
   }
@@ -656,7 +710,7 @@ export async function findCodexMicrosoftStoreBinary(): Promise<string | null> {
   }
 
   for (const candidate of codexMicrosoftStoreBinaryCandidates(packageRoot, entries)) {
-    if (await probeExecutable(candidate)) {
+    if (probe ? await probeExecutable(candidate) : await findExecutable(candidate, { probe })) {
       return candidate;
     }
   }
@@ -676,8 +730,13 @@ async function resolveCodexLaunchPrefix(
   const launch = await resolveCodexLaunch(runtimeSettings);
   const availability = await checkCodexLaunchAvailable(launch);
   if (!availability.available) {
-    throw new Error(
+    if (launch.source === "override") {
+      throw new Error(`Codex command '${launch.command}' not found`);
+    }
+    throw await defaultProviderExecutableError(
+      launch.command,
       "Codex binary not found. Install the Codex CLI (https://github.com/openai/codex) and ensure it is available in your shell PATH.",
+      () => findCodexMicrosoftStoreBinary(false),
     );
   }
   return {
@@ -1046,6 +1105,13 @@ function isUnsupportedCodexThreadSettingsUpdate(error: unknown): boolean {
     error.message.startsWith(
       "Invalid request: unknown variant `thread/settings/update`, expected one of ",
     )
+  );
+}
+
+function isCodexProcessExitError(error: unknown): boolean {
+  return (
+    error instanceof CodexAppServerExitError ||
+    (error instanceof Error && error.message === "Codex app-server client is closed")
   );
 }
 
@@ -1794,6 +1860,8 @@ function mapCodexExecNotificationToToolCall(params: {
           ? { exitCode: params.exitCode }
           : {}),
       };
+  const failureMessage =
+    params.stderr?.trim() || commandExitMessage(params.exitCode) || "Command failed";
   const mapped = mapCodexToolCallEnvelope({
     callId: params.callId ?? null,
     name: "shell",
@@ -1802,7 +1870,7 @@ function mapCodexExecNotificationToToolCall(params: {
       ...(params.cwd ? { cwd: params.cwd } : {}),
     },
     output,
-    error: isFailure ? { message: params.stderr?.trim() || "Command failed" } : null,
+    error: isFailure ? { message: failureMessage } : null,
     cwd: params.cwd ?? null,
   });
   if (!mapped) {
@@ -2176,13 +2244,20 @@ function readCodexSpawnedSubAgentThreadIds(item: unknown): string[] {
   );
 }
 
+function looksLikeRawBase64Image(value: string): boolean {
+  if (value.length <= 64) return false;
+  // Matching the entire payload with a quantified character class can overflow
+  // V8's regexp stack on multi-megabyte images when regexp optimization is off.
+  const end = value.search(/[^A-Za-z0-9+/]/);
+  if (end === -1) return true;
+  const padding = value.slice(end);
+  return padding === "=" || padding === "==";
+}
+
 function codexImageOutputFromResult(result: unknown): ProviderImageOutput | null {
   if (typeof result === "string") {
     const trimmed = result.trim();
-    if (
-      trimmed.toLowerCase().startsWith("data:image/") ||
-      (/^[A-Za-z0-9+/]+={0,2}$/.test(trimmed) && trimmed.length > 64)
-    ) {
+    if (/^data:image\//i.test(trimmed) || looksLikeRawBase64Image(trimmed)) {
       return { data: trimmed };
     }
     return { url: trimmed };
@@ -2203,15 +2278,19 @@ async function mapCodexThreadImageItem(
   normalizedType: string,
   normalizedItem: Record<string, unknown>,
 ): Promise<AgentTimelineItem | null> {
+  const itemId = firstStringField(normalizedItem, ["id"]);
   if (normalizedType === "imageView") {
-    return await renderProviderImageOutputAsAssistantMarkdown({
-      path: firstStringField(normalizedItem, ["path"]),
-    });
+    return await renderProviderImageOutputAsAssistantMarkdown(
+      {
+        path: firstStringField(normalizedItem, ["path"]),
+      },
+      { toolCallId: itemId, imageIndex: 0 },
+    );
   }
 
   if (normalizedItem.status === "failed") {
     return mapCodexToolCallEnvelope({
-      callId: firstStringField(normalizedItem, ["id"]),
+      callId: itemId,
       name: "image_generation",
       input: { prompt: firstStringField(normalizedItem, ["revisedPrompt", "revised_prompt"]) },
       error: normalizedItem.failure ?? { message: "Image generation failed" },
@@ -2227,7 +2306,7 @@ async function mapCodexThreadImageItem(
       data: result?.data ?? null,
       mimeType: result?.mimeType ?? null,
     },
-    { materialize: materializeProviderImage },
+    { materialize: materializeProviderImage, toolCallId: itemId, imageIndex: 0 },
   );
 }
 
@@ -2244,7 +2323,12 @@ function mapCodexAgentMessage(item: Record<string, unknown>): AgentTimelineItem 
 
 export async function threadItemToTimeline(
   item: unknown,
-  options?: { includeUserMessage?: boolean; cwd?: string | null },
+  options?: {
+    includeUserMessage?: boolean;
+    cwd?: string | null;
+    /** Codex has not finished the item. Only items without their own status read it. */
+    inFlight?: boolean;
+  },
 ): Promise<AgentTimelineItem | null> {
   const itemRecord = toObjectRecord(item);
   if (!itemRecord) return null;
@@ -2263,6 +2347,9 @@ export async function threadItemToTimeline(
   }
   if (normalizedType && CODEX_TOOL_THREAD_ITEM_TYPES.has(normalizedType)) {
     return mapCodexToolCallFromThreadItem(normalizedItem, { cwd });
+  }
+  if (normalizedType === "sleep") {
+    return mapCodexSleepItem(normalizedItem, options);
   }
 
   switch (normalizedType) {
@@ -2296,11 +2383,14 @@ async function mcpToolResultImagesToTimeline(item: unknown): Promise<AgentTimeli
     return [];
   }
 
+  const callId = firstStringField(itemRecord, ["id"]);
   const { images } = splitCodexMcpToolResultImages(itemRecord.result);
   const items: AgentTimelineItem[] = [];
-  for (const image of images) {
+  for (const [imageIndex, image] of images.entries()) {
     const imageItem = await renderProviderImageOutputAsAssistantMarkdown(image, {
       materialize: materializeProviderImage,
+      toolCallId: callId,
+      imageIndex,
     });
     if (imageItem) items.push(imageItem);
   }
@@ -2309,7 +2399,7 @@ async function mcpToolResultImagesToTimeline(item: unknown): Promise<AgentTimeli
 
 async function threadItemToTimelineEntries(
   item: unknown,
-  options?: { includeUserMessage?: boolean; cwd?: string | null },
+  options?: Parameters<typeof threadItemToTimeline>[1],
 ): Promise<AgentTimelineItem[]> {
   const timelineItem = await threadItemToTimeline(item, options);
   if (!timelineItem) {
@@ -2368,58 +2458,51 @@ async function readCodexHistoryGroups(
 ) {
   const groups = [];
   const errorTurnIds = new Set(cursor?.errorTurnIds);
-  try {
-    for await (const entry of history.items) {
-      if (!errorTurnIds.has(entry.turn.id)) {
-        const item = readCodexTurnError(
-          entry.turn,
-          "completedAtMs" in entry ? entry.completedAtMs : undefined,
-        );
-        if (item) {
-          errorTurnIds.add(entry.turn.id);
-          // Native pages are newest first. Put the terminal error before the turn's
-          // newest item here so reversal places it after that turn's final output.
-          groups.push({
-            items: [item],
-            turn: entry.turn,
-            timestamp: readCodexTurnHistoryTimestamp(entry.turn, item),
-            startedAt: null,
-            completedAt: null,
-            activity: null,
-            collabControl: null,
-            childThreadIds: [],
-          });
-        }
+  for await (const entry of history.items) {
+    if (!errorTurnIds.has(entry.turn.id)) {
+      const item = readCodexTurnError(
+        entry.turn,
+        "completedAtMs" in entry ? entry.completedAtMs : undefined,
+      );
+      if (item) {
+        errorTurnIds.add(entry.turn.id);
+        // Native pages are newest first. Put the terminal error before the turn's
+        // newest item here so reversal places it after that turn's final output.
+        groups.push({
+          items: [item],
+          turn: entry.turn,
+          timestamp: readCodexTurnHistoryTimestamp(entry.turn, item),
+          startedAt: null,
+          completedAt: null,
+          activity: null,
+          collabControl: null,
+          childThreadIds: [],
+        });
       }
-      const activity = readCodexSubAgentActivity(entry.item);
-      groups.push({
-        items: (await threadItemToTimelineEntries(entry.item, { cwd })).map(
-          limitAgentTimelineItemContent,
-        ),
-        turn: entry.turn,
-        timestamp: readCodexHistoryTimestamp(entry.item),
-        startedAt: normalizeProviderReplayTimestamp(
-          "startedAtMs" in entry ? entry.startedAtMs : null,
-        ),
-        completedAt: normalizeProviderReplayTimestamp(
-          "completedAtMs" in entry ? entry.completedAtMs : null,
-        ),
-        activity,
-        collabControl: readCodexCollabAgentControl(entry.item),
-        childThreadIds: readCodexSpawnedSubAgentThreadIds(entry.item),
-      });
     }
-  } catch (error) {
-    if (!(error instanceof CodexThreadHistoryTooLargeError)) throw error;
+    const activity = readCodexSubAgentActivity(entry.item);
+    const childThreadIds = readCodexSpawnedSubAgentThreadIds(entry.item);
+    const legacySpawn = activity === null && childThreadIds.length > 0;
     groups.push({
-      items: [{ type: "notification" as const, level: "warning" as const, message: error.message }],
-      turn: { id: "" },
-      timestamp: null,
-      startedAt: null,
-      completedAt: null,
-      activity: null,
-      collabControl: null,
-      childThreadIds: [],
+      items: (await threadItemToTimelineEntries(entry.item, { cwd, inFlight: entry.inFlight })).map(
+        (item) => {
+          if (legacySpawn && item.type === "tool_call") {
+            item.metadata = { ...item.metadata, codexChildSpawn: true, codexLegacyChildCall: true };
+          }
+          return limitAgentTimelineItemContent(item);
+        },
+      ),
+      turn: entry.turn,
+      timestamp: readCodexHistoryTimestamp(entry.item),
+      startedAt: normalizeProviderReplayTimestamp(
+        "startedAtMs" in entry ? entry.startedAtMs : null,
+      ),
+      completedAt: normalizeProviderReplayTimestamp(
+        "completedAtMs" in entry ? entry.completedAtMs : null,
+      ),
+      activity,
+      collabControl: readCodexCollabAgentControl(entry.item),
+      childThreadIds,
     });
   }
   return { groups, errorTurnIds: [...errorTurnIds] };
@@ -2496,7 +2579,8 @@ function appendCodexHistoryGroup(
     timeline.push({
       item: limitAgentTimelineItemContent(settledTimelineItem),
       timestamp: timestamp ?? undefined,
-      ...(timelineItem.type === "user_message" && typeof turn.id === "string"
+      ...(timelineItem.type === "user_message" ||
+      (timelineItem.type === "tool_call" && timelineItem.name === "request_user_input_async")
         ? { providerTurnId: turn.id }
         : {}),
     });
@@ -2595,7 +2679,7 @@ async function codexDescendantRoutes(
     if (!parentId) continue;
     const toolCall = await threadItemToTimeline({
       type: "subAgentActivity",
-      kind: "started",
+      kind: "interacted",
       id: `codex-subagent:${id}`,
       agentThreadId: id,
       agentPath: spawn?.agent_path ?? thread.agentNickname ?? id,
@@ -3852,12 +3936,6 @@ async function readCodexConfiguredDefaults(
   return mergeCodexConfiguredDefaults(savedConfigDefaults, configReadDefaults);
 }
 
-interface CodexSkillPromptBlock {
-  type: "skill";
-  name: string;
-  path: string;
-}
-
 function enabledCodexSkills(
   entries: unknown[],
 ): Array<{ name: string; description: string; path: string }> {
@@ -3882,8 +3960,6 @@ function enabledCodexSkills(
   return Array.from(skillsByName.values());
 }
 
-type CodexPromptContentBlock = AgentPromptContentBlock | CodexSkillPromptBlock;
-type CodexPromptInput = string | CodexPromptContentBlock[];
 interface CodexTextElement {
   byteRange: {
     start: number;
@@ -4039,12 +4115,17 @@ function buildCodexCustomProviderConfig(
     model_provider: providerKey,
     model_providers: {
       [providerKey]: providerConfig,
+      // Codex resolves existing threads using the provider key saved on the thread.
+      ...(!CODEX_BUILTIN_MODEL_PROVIDER_IDS.has(customProvider.id)
+        ? { [customProvider.id]: providerConfig }
+        : {}),
     },
   };
 }
 
 interface CodexSubAgentCallState {
   callId: string;
+  legacySpawnCallId?: string;
   toolCall: ToolCallTimelineItem;
   parentCallId: string | null;
   parentSubagentId: string | null;
@@ -4129,7 +4210,8 @@ export class CodexAppServerAgentSession implements AgentSession {
   private persistedHistory: PersistedTimelineEntry[] = [];
   private loadingPersistedHistory = false;
   private historyRestored = false;
-  private readonly olderHistoryCursors = new Map<string, CodexHistoryCursor>();
+  // A null position retries a child whose first saved window could not be read.
+  private readonly olderHistoryCursors = new Map<string, CodexHistoryCursor | null>();
   private persistedProviderSubagentEvents: AgentStreamEvent[] = [];
   private readonly deferredSubagentTurns: Map<string, string>;
   private cachedRuntimeInfo: AgentRuntimeInfo | null = null;
@@ -4144,6 +4226,10 @@ export class CodexAppServerAgentSession implements AgentSession {
   private mcpElicitationPermissionIds = new Map<number, string>();
   private pendingPermissionHandlers = new Map<string, CodexPendingPermissionHandler>();
   private resolvedPermissionRequests = new Set<string>();
+  // Denial reasons by Codex item id, held until Codex settles the item.
+  private deniedItemErrors = new Map<string, { message: string }>();
+  private lookupSavedRootReply?: AgentResumeSessionOptions["hasSavedRootReply"];
+  private readonly savedRootReplyByItem = new Map<string, boolean>();
   private pendingAgentMessages = new Map<string, string>();
   private pendingReasoning = new Map<string, string[]>();
   private pendingCommandOutputDeltas = new Map<string, string[]>();
@@ -4166,6 +4252,9 @@ export class CodexAppServerAgentSession implements AgentSession {
       finished: boolean;
     }
   >();
+  private activeInterrupt: Promise<void> | null = null;
+  private activeForceInterrupt: Promise<void> | null = null;
+  private connectAbort: AbortController | null = null;
   private interruptedTurnCleanup: Promise<void> | null = null;
   private pendingUnlabeledTerminalInteractions = new Map<
     string,
@@ -4173,6 +4262,8 @@ export class CodexAppServerAgentSession implements AgentSession {
   >();
   private nextTerminalInteractionOrdinal = 0;
   private emittedTerminalInteractionKeys = new Set<string>();
+  // Shell calls can outlive the foreground turn that started them.
+  private readonly runningShellTurnIds = new Map<string, string>();
   private emittedExecCommandStartedCallIds = new Set<string>();
   private emittedExecCommandCompletedCallIds = new Set<string>();
   private emittedItemStartedIds = new Set<string>();
@@ -4181,6 +4272,7 @@ export class CodexAppServerAgentSession implements AgentSession {
   private subAgentCallsByCallId = new Map<string, CodexSubAgentCallState>();
   private subAgentCallIdByChildThreadId = new Map<string, string>();
   private pendingSubAgentNotificationsByThreadId = new Map<string, ParsedCodexNotification[]>();
+  private readonly seedingOlderSubagents = new Map<string, PendingOlderSubagentSeed>();
   private warnedUnknownNotificationMethods = new Set<string>();
   private warnedInvalidNotificationPayloads = new Set<string>();
   private warnedIncompleteEditToolCallIds = new Set<string>();
@@ -4225,9 +4317,11 @@ export class CodexAppServerAgentSession implements AgentSession {
     name: string;
   } | null = null;
   private cachedSkills: Array<{ name: string; description: string; path: string }> | null = null;
+  private pendingLiteralFollowUpPrompt: string | null = null;
 
   private readonly usageSessionKey = randomUUID();
   private readonly harnessEnvironment: Record<string, string>;
+  private readImportedSettings: boolean;
 
   usageSession() {
     if (this.closed) return null;
@@ -4253,7 +4347,11 @@ export class CodexAppServerAgentSession implements AgentSession {
     private readonly initialResumePurpose: "interactive" | "history" = "interactive",
     private readonly loadHistoryOnResume: boolean = true,
     private readonly deferNativeResume?: boolean,
+    importOptions?: Pick<AgentResumeSessionOptions, "ownedChildren" | "hasSavedRootReply"> & {
+      readImportedSettings: boolean;
+    },
   ) {
+    this.readImportedSettings = importOptions?.readImportedSettings ?? false;
     this.logger = logger.child({
       module: "agent",
       provider: CODEX_PROVIDER,
@@ -4286,13 +4384,71 @@ export class CodexAppServerAgentSession implements AgentSession {
     this.requestedServiceTier = readCodexServiceTier(this.providerOptions);
     this.planModeEnabled = this.providerOptions.plan_mode === true;
 
-    this.restoreResumeState();
+    this.restoreResumeState(importOptions);
   }
 
-  private restoreResumeState(): void {
+  private registerOwnedChildRoutes(owned: AgentResumeSessionOptions["ownedChildren"]): void {
+    if (!owned?.length) return;
+    const routes = new Set(owned.filter((child) => child.toolCallId).map((child) => child.id));
+    for (const child of owned) {
+      if (!child.toolCallId) continue;
+      const tool = {
+        type: "tool_call" as const,
+        callId: child.toolCallId,
+        name: "Sub-agent",
+        detail: {
+          type: "sub_agent" as const,
+          subAgentType: child.title ?? "Codex subagent",
+          description: child.description ?? "",
+          log: "",
+          actions: [],
+        },
+      };
+      this.registerPersistedSubagentRoute(
+        child.id,
+        child.status === "failed"
+          ? { ...tool, status: child.status, error: { message: "Sub-agent failed" } }
+          : { ...tool, status: child.status, error: null },
+        child.parentSubagentId && routes.has(child.parentSubagentId)
+          ? `codex-subagent:${child.parentSubagentId}`
+          : null,
+        child.parentSubagentId,
+      );
+    }
+  }
+
+  private registerPersistedSubagentRoute(
+    childThreadId: string,
+    toolCall: ToolCallTimelineItem,
+    parentCallId: string | null,
+    parentSubagentId: string | null,
+    olderRead?: CodexOlderHistoryRead,
+  ): CodexSubAgentCallState | undefined {
+    const callId = `codex-subagent:${childThreadId}`;
+    this.beginOlderSubagentSeed(childThreadId, callId, olderRead);
+    this.registerSubAgentToolCall({
+      timelineItem: { ...toolCall, callId },
+      rawItem: { agentThreadId: childThreadId },
+      childThreadIds: [childThreadId],
+      parentCallId,
+      parentSubagentId,
+      deferUpsert: true,
+    });
+    const state = this.subAgentCallsByCallId.get(callId);
+    if (!state?.childThreadIds.has(childThreadId)) {
+      if (olderRead?.seedIds.delete(childThreadId)) this.releaseOlderSubagentSeed(childThreadId);
+      return;
+    }
+    state.legacySpawnCallId = toolCall.callId !== callId ? toolCall.callId : undefined;
+    state.toolCall = toolCall;
+    return state;
+  }
+
+  private restoreResumeState(
+    options?: Pick<AgentResumeSessionOptions, "ownedChildren" | "hasSavedRootReply">,
+  ): void {
     if (this.resumeHandle?.sessionId) {
       this.currentThreadId = this.resumeHandle.sessionId;
-      this.historyPending = this.loadHistoryOnResume;
       this.savedThreadId = this.resumeHandle.sessionId;
       this.historyIndexed = false;
       // Resuming can start a goal before the caller receives the session.
@@ -4301,10 +4457,11 @@ export class CodexAppServerAgentSession implements AgentSession {
     // Config-only reloads keep the existing timeline and must continue at its cursor.
     // A fresh history load deliberately ignores this state and starts at the latest page.
     if (!this.loadHistoryOnResume) {
+      this.lookupSavedRootReply = options?.hasSavedRootReply;
       const history = z
         .object({
           // Persistence projection omits empty objects when no older pages remain.
-          cursors: z.record(z.string(), CodexHistoryCursorSchema).default({}),
+          cursors: z.record(z.string(), CodexHistoryCursorSchema.nullable()).default({}),
           userTurns: z.array(z.tuple([z.string(), z.string().nullable()])),
         })
         .optional()
@@ -4315,6 +4472,7 @@ export class CodexAppServerAgentSession implements AgentSession {
         this.rememberCodexUserMessageTurn(id, turnId ?? undefined);
       // A config-only reload already has the timeline and its saved rewind index.
       if (history) this.historyIndexed = true;
+      this.registerOwnedChildRoutes(options?.ownedChildren);
     }
   }
 
@@ -4366,15 +4524,32 @@ export class CodexAppServerAgentSession implements AgentSession {
       this.connectionState = "history-ready";
       return;
     }
-    const { client, initialized } = await codexAppServerStartup.start({
-      stateDirKey: codexStartupStateDirKey(this.harnessEnvironment),
-      spawn: this.spawnAppServer,
-      createClient: (child) =>
-        new CodexAppServerClient(child, this.logger, () => this.traceContext()),
-      initializeParams: buildCodexAppServerInitializeParams(),
-      logger: this.logger,
-      signal: this.startupAbort.signal,
-    });
+    const connectAbort = new AbortController();
+    const onStartupAbort = () => connectAbort.abort(this.startupAbort.signal.reason);
+    if (this.startupAbort.signal.aborted) {
+      connectAbort.abort(this.startupAbort.signal.reason);
+    } else {
+      this.startupAbort.signal.addEventListener("abort", onStartupAbort, { once: true });
+    }
+    this.connectAbort = connectAbort;
+    let startedConnection: { client: CodexAppServerClient; initialized: unknown };
+    try {
+      startedConnection = await codexAppServerStartup.start({
+        stateDirKey: codexStartupStateDirKey(this.harnessEnvironment),
+        spawn: this.spawnAppServer,
+        createClient: (child) =>
+          new CodexAppServerClient(child, this.logger, () => this.traceContext(), {
+            ownsProcessGroup: ownedProcessGroupChildren.has(child),
+          }),
+        initializeParams: buildCodexAppServerInitializeParams(),
+        logger: this.logger,
+        signal: connectAbort.signal,
+      });
+    } finally {
+      if (this.connectAbort === connectAbort) this.connectAbort = null;
+      this.startupAbort.signal.removeEventListener("abort", onStartupAbort);
+    }
+    const { client, initialized } = startedConnection;
     if (this.closed) {
       await client.dispose();
       throw this.createClosedError();
@@ -4385,7 +4560,7 @@ export class CodexAppServerAgentSession implements AgentSession {
     // ownership must live for the whole connection, including startup notifications.
     this.background.start({ client, thread: null });
     client.setUnexpectedTerminationHandler((error) => {
-      this.pendingNotifications = this.queueUnexpectedTermination(error);
+      this.pendingNotifications = this.queueUnexpectedTermination(client, error);
     });
     client.setNotificationHandler((method, params) => {
       this.handleNotification(method, params);
@@ -4411,21 +4586,15 @@ export class CodexAppServerAgentSession implements AgentSession {
       }
 
       this.speedModels =
-        CodexModelListResponseSchema.parse(await client.request("model/list", {})).data ?? [];
-      this.normalizeSpeed();
+        CodexModelListResponseSchema.parse(
+          await readCodexModelPages((params) => client.request("model/list", params)),
+        ).data ?? [];
+      if (!this.readImportedSettings) this.normalizeSpeed();
       await this.loadResolvedConfig();
       await this.loadCollaborationModes();
       await this.loadSkills();
 
-      if (this.currentThreadId) {
-        if (await this.shouldResumeNativeThread()) await this.ensureThreadLoaded();
-        else this.nativeThreadDeferred = true;
-        if (this.loadHistoryOnResume && !this.historyRestored) {
-          await this.loadPersistedHistory(this.client);
-          this.historyRestored = true;
-        }
-        await this.applyDefaultModelAndThinking();
-      }
+      await this.restoreResumedThread();
 
       if (this.closed) {
         throw this.createClosedError();
@@ -4448,6 +4617,26 @@ export class CodexAppServerAgentSession implements AgentSession {
         );
       }
       throw error;
+    }
+  }
+
+  private async restoreResumedThread(): Promise<void> {
+    if (this.currentThreadId) {
+      if (await this.shouldResumeNativeThread()) await this.ensureThreadLoaded();
+      else this.nativeThreadDeferred = true;
+      if (this.loadHistoryOnResume && !this.historyRestored) {
+        await this.loadPersistedHistory(this.client);
+        this.historyRestored = true;
+      }
+      if (!this.loadHistoryOnResume)
+        await this.replayPendingSubAgentNotifications([
+          ...this.subAgentCallIdByChildThreadId.keys(),
+        ]);
+      await this.applyDefaultModelAndThinking();
+      if (this.readImportedSettings) {
+        this.normalizeSpeed();
+        this.readImportedSettings = false;
+      }
     }
   }
 
@@ -4551,18 +4740,55 @@ export class CodexAppServerAgentSession implements AgentSession {
     };
   }
 
-  private async queueUnexpectedTermination(error: Error): Promise<void> {
-    this.connectionState = "disconnected";
+  private async queueUnexpectedTermination(
+    client: CodexAppServerClient,
+    error: Error,
+  ): Promise<void> {
+    if (!this.activeInterrupt) this.connectionState = "disconnected";
     this.background.stop();
     // Finish notifications already received from this process before ending
     // their turn, so queued retry notices cannot reopen a failed retry row.
     await this.pendingNotifications;
-    if (!this.closed) this.handleUnexpectedTermination(error);
+    await this.finishUnexpectedTermination(client, error);
+  }
+
+  private async finishUnexpectedTermination(
+    client: CodexAppServerClient,
+    error: Error,
+  ): Promise<void> {
+    if (this.closed || this.client !== client) return;
+    const settlingInterrupt =
+      this.activeInterrupt !== null &&
+      (this.activeForegroundTurnId !== null || this.currentTurnId !== null);
+    try {
+      await client.dispose();
+    } catch (disposeError) {
+      if (!this.closed && this.client === client) this.connectionState = "connected";
+      this.logger.warn({ err: disposeError }, "Could not confirm Codex app-server exit");
+      return;
+    }
+    if (this.closed || this.client !== client) return;
+    if (settlingInterrupt) {
+      this.retireDisconnectedClientState();
+      this.settleInterruptedTurn();
+      return;
+    }
+    this.handleUnexpectedTermination(error);
+  }
+
+  private retireDisconnectedClientState(): void {
+    this.client = null;
+    this.connectionState = "disconnected";
+    this.background.stop();
+    this.runningShellTurnIds.clear();
+    this.terminalProcessIdsByTurnId.clear();
+    this.currentThreadId = this.savedCurrentThreadId();
   }
 
   private handleUnexpectedTermination(error: Error): void {
     this.connectionState = "disconnected";
     this.background.stop();
+    this.runningShellTurnIds.clear();
     const hasActiveRootTurn = this.activeForegroundTurnId !== null || this.currentTurnId !== null;
     this.clearPendingPermissions({ preservePlanApprovals: !hasActiveRootTurn });
     if (hasActiveRootTurn) {
@@ -4728,7 +4954,7 @@ export class CodexAppServerAgentSession implements AgentSession {
     const runs = resolved ?? "default";
     this.providerOptions = { ...this.providerOptions, service_tier: runs };
     this.requestedServiceTier = runs;
-    this.openOptionsPatch = { service_tier: runs };
+    this.openOptionsPatch = { ...this.openOptionsPatch, service_tier: runs };
   }
 
   private get serviceTier(): string | null {
@@ -4871,17 +5097,18 @@ export class CodexAppServerAgentSession implements AgentSession {
   private async readThreadHistory(
     client: CodexAppServerClientLike | null,
   ): Promise<CodexThreadHistory> {
-    if (!client || !this.currentThreadId) {
+    const threadId = this.savedCurrentThreadId();
+    if (!client || !threadId) {
       return { timeline: [], providerSubagentEvents: [] };
     }
     const history = await loadCodexThreadHistoryTimeline({
       client,
-      threadId: this.currentThreadId,
+      threadId,
       cwd: this.config.cwd ?? null,
     });
     this.olderHistoryCursors.clear();
     this.config.title ||= history.title;
-    this.rememberOlderHistoryCursor(this.currentThreadId, history.nextCursor);
+    this.rememberOlderHistoryCursor(threadId, history.nextCursor);
     const { timeline, subAgentRoutes } = history;
     this.subAgentCallsByCallId.clear();
     this.subAgentCallIdByChildThreadId.clear();
@@ -4899,6 +5126,7 @@ export class CodexAppServerAgentSession implements AgentSession {
     this.resetCodexUserMessageTurns();
     for (const entry of timeline) {
       if (entry.item.type === "tool_call" && entry.item.name === "request_user_input_async") {
+        this.asyncQuestions.rememberTurn(entry.item.callId, entry.providerTurnId);
         entry.item = this.asyncQuestions.timeline(entry.item.callId) ?? entry.item;
       }
       if (entry.item.type === "user_message") {
@@ -4913,7 +5141,7 @@ export class CodexAppServerAgentSession implements AgentSession {
     const history = await this.readThreadHistory(client);
     this.persistedHistory = history.timeline;
     this.persistedProviderSubagentEvents = history.providerSubagentEvents;
-    this.historyPending = history.timeline.length > 0;
+    this.historyPending = true;
   }
 
   // Turns and rewind route by the thread's earlier turns and sub-agents. A resumed
@@ -4923,15 +5151,75 @@ export class CodexAppServerAgentSession implements AgentSession {
     await this.readThreadHistory(this.client);
   }
 
+  private async ensureRewindTargetIndexed(messageId: string): Promise<void> {
+    await this.ensureHistoryIndexed();
+    const threadId = this.currentThreadId;
+    if (!threadId) return;
+    let cursor = this.olderHistoryCursors.get(threadId);
+    while (cursor && this.rewindNeedsEarlierPrompt(messageId)) {
+      await this.loadOlderHistory();
+      cursor = this.olderHistoryCursors.get(threadId);
+    }
+  }
+
+  private rewindNeedsEarlierPrompt(messageId: string): boolean {
+    if (!this.userMessageTurnIndexes.has(messageId)) return true;
+    // A rewind retires a complete native turn. Include a prompt from before that turn when one
+    // exists so the cut can name the last retained prompt, including across a provider page.
+    const targetTurn = this.userMessageProviderTurnIds.get(messageId);
+    const firstMessage = this.userMessageTurnIds[0];
+    return (
+      targetTurn !== undefined && this.userMessageProviderTurnIds.get(firstMessage) === targetTurn
+    );
+  }
+
+  async findRewindPredecessor(messageId: string): Promise<string | null> {
+    await this.connect();
+    await this.ensureRewindTargetIndexed(messageId);
+    const index = this.codexUserMessageTurns();
+    const target = index.resolve(messageId);
+    if (!target?.turnId) {
+      throw new Error(
+        `Codex could not verify the native turn containing user message ${messageId}`,
+      );
+    }
+    const messages = index.list();
+    return messages[codexTurnStart(messages, target.index) - 1]?.messageId ?? null;
+  }
+
   private reusableDeferredCallId(
     threadId: string,
     rootRoutes: readonly PersistedSubAgentRoute[],
-    options?: { reuseDeferredRoutes: boolean },
+    options?: { reuseDeferredRoutes: boolean; olderRead?: CodexOlderHistoryRead },
   ): string | undefined {
+    if (options?.olderRead) {
+      if (!options.olderRead.knownChildCalls.get(threadId)) return undefined;
+      return this.subAgentCallIdByChildThreadId.get(threadId) ?? `codex-subagent:${threadId}`;
+    }
     if (!options?.reuseDeferredRoutes || !this.deferredSubagentTurns.has(threadId))
       return undefined;
     if (rootRoutes.some((route) => route.childThreadId === threadId)) return undefined;
     return this.subAgentCallIdByChildThreadId.get(threadId);
+  }
+
+  private async readSubagentRoutes(
+    client: CodexAppServerClientLike,
+    rootRoutes: readonly PersistedSubAgentRoute[],
+    parentSubagentId: string | null,
+    olderRead?: CodexOlderHistoryRead,
+  ) {
+    // Thread summaries include ownership even for grandchildren and archived children.
+    // Discover them without reading their tool output or assistant messages.
+    const ancestorThreadId = olderRead?.ancestorThreadId ?? this.currentThreadId;
+    const descendants = await listCodexDescendantRoutes(client, ancestorThreadId).catch((error) => {
+      this.logger.trace({ err: error }, "Failed to list persisted Codex descendants");
+      return new Map<string, PersistedSubAgentRoute[]>();
+    });
+    const roots = new Map(rootRoutes.map((route) => [route.childThreadId, route]));
+    for (const route of descendants.get(parentSubagentId ?? ancestorThreadId ?? "") ?? []) {
+      if (!roots.has(route.childThreadId)) roots.set(route.childThreadId, route);
+    }
+    return { ancestorThreadId, descendants, roots };
   }
 
   private async loadPersistedSubAgentHistories(
@@ -4939,33 +5227,33 @@ export class CodexAppServerAgentSession implements AgentSession {
     rootRoutes: readonly PersistedSubAgentRoute[],
     parentCallId: string | null,
     parentSubagentId: string | null,
-    options?: { reuseDeferredRoutes: boolean },
+    options?: { reuseDeferredRoutes: boolean; olderRead?: CodexOlderHistoryRead },
   ): Promise<void> {
-    // Thread summaries include ownership even for grandchildren and archived children.
-    // Discover them without reading their tool output or assistant messages.
-    const descendants = await listCodexDescendantRoutes(client, this.currentThreadId).catch(
-      (error) => {
-        this.logger.trace({ err: error }, "Failed to list persisted Codex descendants");
-        return new Map<string, PersistedSubAgentRoute[]>();
-      },
+    const { ancestorThreadId, descendants, roots } = await this.readSubagentRoutes(
+      client,
+      rootRoutes,
+      parentSubagentId,
+      options?.olderRead,
     );
-    const roots = new Map(rootRoutes.map((route) => [route.childThreadId, route]));
-    for (const route of descendants.get(parentSubagentId ?? this.currentThreadId ?? "") ?? []) {
-      if (!roots.has(route.childThreadId)) roots.set(route.childThreadId, route);
-    }
-    const queue = [...roots.values()].map((route) => ({ route, parentCallId, parentSubagentId }));
+    const queue: {
+      route: PersistedSubAgentRoute;
+      parentCallId: string | null;
+      parentSubagentId: string | null;
+    }[] = [];
     function enqueueChildren(
       routes: Iterable<PersistedSubAgentRoute>,
-      owningCallId: string,
-      owningSubagentId: string,
+      owningCallId: string | null,
+      owningSubagentId: string | null,
     ): void {
       for (const route of routes) {
+        if (options?.olderRead?.knownChildCalls.get(route.childThreadId) === null) continue;
         const queued = queue.find((pending) => pending.route.childThreadId === route.childThreadId);
         if (queued) queued.route = route;
         else queue.push({ route, parentCallId: owningCallId, parentSubagentId: owningSubagentId });
       }
     }
-    const visitedThreadIds = new Set(this.currentThreadId ? [this.currentThreadId] : []);
+    enqueueChildren(roots.values(), parentCallId, parentSubagentId);
+    const visitedThreadIds = new Set(ancestorThreadId ? [ancestorThreadId] : []);
     const replayed: {
       route: PersistedSubAgentRoute;
       state: CodexSubAgentCallState;
@@ -4986,16 +5274,14 @@ export class CodexAppServerAgentSession implements AgentSession {
         continue;
       }
       const toolCall = entry.item;
-      this.registerSubAgentToolCall({
-        timelineItem: toolCall,
-        rawItem: { agentThreadId: childThreadId },
-        childThreadIds: [childThreadId],
-        parentCallId: next.parentCallId,
-        parentSubagentId: next.parentSubagentId,
-        deferUpsert: true,
-      });
-      const state = this.subAgentCallsByCallId.get(toolCall.callId);
-      if (!state?.childThreadIds.has(childThreadId)) continue;
+      const state = this.registerPersistedSubagentRoute(
+        childThreadId,
+        toolCall,
+        next.parentCallId,
+        next.parentSubagentId,
+        options?.olderRead,
+      );
+      if (!state) continue;
 
       const history = await this.readOrDeferSubAgentHistory(
         client,
@@ -5007,7 +5293,7 @@ export class CodexAppServerAgentSession implements AgentSession {
         (descendants.get(childThreadId) ?? []).map((route) => [route.childThreadId, route]),
       );
       for (const route of history.routes) childRoutes.set(route.childThreadId, route);
-      enqueueChildren(childRoutes.values(), toolCall.callId, childThreadId);
+      enqueueChildren(childRoutes.values(), state.callId, childThreadId);
       replayed.push({ route: next.route, state, timeline: history.timeline });
     }
     // Settle nested cards before emitting the parent timelines that contain them.
@@ -5015,10 +5301,35 @@ export class CodexAppServerAgentSession implements AgentSession {
       route.entry.item = state.toolCall;
     }
     for (const { route, state, timeline } of replayed) {
-      this.emitProviderSubagentUpsert(route.childThreadId, state, state.toolCall.status);
-      for (const entry of timeline) {
-        this.emitProviderSubagentTimeline(route.childThreadId, entry.item, entry.timestamp);
+      this.publishReplayedSubagent(route.childThreadId, state, timeline, options?.olderRead);
+    }
+  }
+
+  private publishReplayedSubagent(
+    childThreadId: string,
+    state: CodexSubAgentCallState,
+    timeline: readonly PersistedTimelineEntry[],
+    olderRead?: CodexOlderHistoryRead,
+  ): void {
+    if (olderRead) {
+      const descriptor = this.describeProviderSubagent(childThreadId, state, state.toolCall.status);
+      if (descriptor && !olderRead.knownChildCalls.has(descriptor.id)) {
+        olderRead.children.push({
+          descriptor,
+          entries: timeline,
+          olderHistoryCursor: this.captureOlderHistoryCursor(descriptor.id),
+        });
       }
+      return;
+    }
+    this.emitProviderSubagentUpsert(childThreadId, state, state.toolCall.status);
+    for (const entry of timeline) {
+      this.emitProviderSubagentTimeline(
+        childThreadId,
+        entry.item,
+        entry.timestamp,
+        entry.item.type === "assistant_message" ? true : undefined,
+      );
     }
   }
 
@@ -5063,6 +5374,7 @@ export class CodexAppServerAgentSession implements AgentSession {
         { err: error, childThreadId },
         "Failed to load persisted Codex child history",
       );
+      this.olderHistoryCursors.set(childThreadId, null);
       return null;
     });
     if (history) this.rememberOlderHistoryCursor(childThreadId, history.nextCursor);
@@ -5124,29 +5436,17 @@ export class CodexAppServerAgentSession implements AgentSession {
       if (!state) continue;
       toolCall.status = state.toolCall.status;
       toolCall.error = state.toolCall.error;
-      if (callId === toolCall.callId) continue;
-      this.subAgentCallsByCallId.delete(state.callId);
-      state.callId = toolCall.callId;
+      if ((state.legacySpawnCallId ?? state.callId) === toolCall.callId) continue;
+      state.legacySpawnCallId = toolCall.callId !== state.callId ? toolCall.callId : undefined;
       state.toolCall = toolCall;
-      this.subAgentCallsByCallId.set(state.callId, state);
       const parent = state.parentCallId
         ? this.subAgentCallsByCallId.get(state.parentCallId)
         : undefined;
-      const previousItem = callId ? parent?.childItems.get(callId) : undefined;
-      if (parent && callId && previousItem?.type === "tool_call") {
-        parent.childItems.delete(callId);
-        parent.childItems.set(state.callId, { ...previousItem, callId: state.callId });
-        parent.childItemOrder = parent.childItemOrder.map((id) =>
-          id === callId ? state.callId : id,
-        );
+      const previousItem = parent?.childItems.get(state.callId);
+      if (parent && previousItem?.type === "tool_call") {
+        parent.childItems.set(state.callId, { ...previousItem, callId: toolCall.callId });
       }
-      for (const id of state.childThreadIds) {
-        this.subAgentCallIdByChildThreadId.set(id, state.callId);
-        this.emitProviderSubagentUpsert(id, state, state.toolCall.status);
-      }
-      for (const child of this.subAgentCallsByCallId.values()) {
-        if (child.parentCallId === callId) child.parentCallId = state.callId;
-      }
+      this.emitProviderSubagentUpsert(route.childThreadId, state, state.toolCall.status);
     }
     return history.timeline;
   }
@@ -5161,37 +5461,165 @@ export class CodexAppServerAgentSession implements AgentSession {
     return threadId !== null && this.olderHistoryCursors.has(threadId);
   }
 
+  captureOlderHistoryCursor(subagentId?: string): string | undefined {
+    const threadId = subagentId ?? this.currentThreadId;
+    if (!threadId) return undefined;
+    const cursor = this.olderHistoryCursors.get(threadId);
+    const throughTurnId = subagentId ? this.deferredSubagentTurns.get(subagentId) : undefined;
+    if (cursor === undefined && !throughTurnId) return undefined;
+    return JSON.stringify({
+      threadId,
+      cursor: cursor ?? null,
+      throughTurnId,
+    });
+  }
+
+  async readOlderHistoryPage(
+    token: string,
+    subagentId?: string,
+    knownChildCalls?: ReadonlyMap<string, string | null>,
+    options?: { ownedSource?: boolean; entriesOnly?: boolean },
+  ): Promise<OlderProviderHistoryPage> {
+    const position = z
+      .object({
+        threadId: z.string(),
+        cursor: CodexHistoryCursorSchema.nullable(),
+        throughTurnId: z.string().optional(),
+        reconcileChildReplies: z.boolean().optional(),
+      })
+      .parse(JSON.parse(token));
+    if (
+      subagentId
+        ? position.threadId !== subagentId
+        : !options?.ownedSource && position.threadId !== this.savedCurrentThreadId()
+    ) {
+      throw new Error("Saved Codex history cursor belongs to a different thread");
+    }
+    const olderRead: CodexOlderHistoryRead | undefined =
+      knownChildCalls && !options?.entriesOnly
+        ? {
+            ancestorThreadId: subagentId ? this.savedCurrentThreadId() : position.threadId,
+            knownChildCalls,
+            children: [],
+            seedIds: new Set<string>(),
+          }
+        : undefined;
+    const releaseUncommittedChildSeeds = () => {
+      for (const id of olderRead?.seedIds ?? []) this.releaseOlderSubagentSeed(id);
+    };
+    const history = await this.readEarlierHistory(
+      position.threadId,
+      position.cursor ?? undefined,
+      subagentId,
+      position.throughTurnId,
+      olderRead,
+      options?.entriesOnly,
+    ).catch((error) => {
+      releaseUncommittedChildSeeds();
+      throw error;
+    });
+    const reconcileChildReplies = Boolean(
+      subagentId &&
+      (position.reconcileChildReplies || (!position.cursor && !position.throughTurnId)),
+    );
+    return {
+      entries: history.timeline,
+      nextCursor: history.nextCursor
+        ? JSON.stringify({
+            ...position,
+            cursor: history.nextCursor,
+            ...(reconcileChildReplies ? { reconcileChildReplies } : {}),
+          })
+        : null,
+      ...(reconcileChildReplies ? { reconcileChildReplies } : {}),
+      legacyChildSpawns: history.subAgentRoutes.flatMap(
+        ({ childThreadId, entry, legacyCollaboration }) =>
+          legacyCollaboration &&
+          entry.item.type === "tool_call" &&
+          olderRead?.knownChildCalls.get(childThreadId) === `codex-subagent:${childThreadId}`
+            ? [{ childId: childThreadId, callId: entry.item.callId }]
+            : [],
+      ),
+      legacyChildSpawnsCommitted: (children) => {
+        for (const child of children) {
+          const callId = this.subAgentCallIdByChildThreadId.get(child.id);
+          if (callId !== `codex-subagent:${child.id}` || !child.toolCallId) continue;
+          const state = this.subAgentCallsByCallId.get(callId);
+          if (state?.parentSubagentId === child.parentSubagentId)
+            state.legacySpawnCallId = child.toolCallId;
+        }
+      },
+      children: olderRead?.children,
+      childHistoryCommitted: olderRead
+        ? async (id, seeded = true) => {
+            if (!olderRead.seedIds.delete(id)) return;
+            const child = olderRead.children.find(({ descriptor }) => descriptor.id === id);
+            await this.finishOlderSubagentSeed(id, seeded ? (child?.entries ?? []) : []);
+          }
+        : undefined,
+      releaseUncommittedChildSeeds,
+    };
+  }
+
   async loadOlderHistory(subagentId?: string): Promise<PersistedTimelineEntry[]> {
     const threadId = subagentId ?? this.currentThreadId;
     const cursor = threadId ? this.olderHistoryCursors.get(threadId) : undefined;
-    if (!threadId || !cursor) return [];
+    if (!threadId || cursor === undefined) return [];
+    const history = await this.readEarlierHistory(
+      threadId,
+      cursor ?? undefined,
+      subagentId,
+      subagentId ? this.deferredSubagentTurns.get(subagentId) : undefined,
+    );
+    this.rememberOlderHistoryCursor(threadId, history.nextCursor);
+    return history.timeline;
+  }
+
+  private async readEarlierHistory(
+    threadId: string,
+    cursor: CodexHistoryCursor | undefined,
+    subagentId: string | undefined,
+    throughTurnId: string | undefined,
+    olderRead?: CodexOlderHistoryRead,
+    entriesOnly?: boolean,
+  ) {
     const history = await this.withHistoryClient(async (client) => {
       const page = await loadCodexThreadHistoryTimeline({
         threadId,
         client,
         cursor,
         cwd: this.config.cwd ?? null,
-        throughTurnId: subagentId ? this.deferredSubagentTurns.get(subagentId) : undefined,
+        throughTurnId,
       });
+      if (entriesOnly) return page;
       const missingRoutes = page.subAgentRoutes.filter(
-        (route) => !this.subAgentCallIdByChildThreadId.has(route.childThreadId),
+        (route) =>
+          !(olderRead?.knownChildCalls ?? this.subAgentCallIdByChildThreadId).has(
+            route.childThreadId,
+          ),
       );
       if (missingRoutes.length) {
         // Keep established sibling history at its saved turn when adding older branches.
         await this.loadPersistedSubAgentHistories(
           client,
           missingRoutes,
-          subagentId ? (this.subAgentCallIdByChildThreadId.get(subagentId) ?? null) : null,
+          subagentId
+            ? (olderRead?.knownChildCalls.get(subagentId) ??
+                this.subAgentCallIdByChildThreadId.get(subagentId) ??
+                null)
+            : null,
           subagentId ?? null,
-          { reuseDeferredRoutes: true },
+          { reuseDeferredRoutes: true, olderRead },
         );
       }
       return page;
     });
-    this.rememberOlderHistoryCursor(threadId, history.nextCursor);
-    if (!subagentId) {
+    if (!entriesOnly && !subagentId && threadId === this.savedCurrentThreadId()) {
       const olderIds: string[] = [];
       for (const entry of history.timeline) {
+        if (entry.item.type === "tool_call" && entry.item.name === "request_user_input_async") {
+          this.asyncQuestions.rememberTurn(entry.item.callId, entry.providerTurnId);
+        }
         if (entry.item.type !== "user_message" || !entry.item.messageId) continue;
         const id = entry.item.messageId;
         if (!this.userMessageTurnIndexes.has(id)) olderIds.push(id);
@@ -5200,7 +5628,7 @@ export class CodexAppServerAgentSession implements AgentSession {
       this.userMessageTurnIds.unshift(...olderIds);
       this.userMessageTurnIds.forEach((id, index) => this.userMessageTurnIndexes.set(id, index));
     }
-    return history.timeline;
+    return history;
   }
 
   private threadResumeParams(threadId: string): Record<string, unknown> {
@@ -5236,6 +5664,33 @@ export class CodexAppServerAgentSession implements AgentSession {
     return params;
   }
 
+  private async selectLoadedThreadModelProvider(
+    client: CodexAppServerClientLike,
+    threadId: string,
+    params: Record<string, unknown>,
+  ): Promise<void> {
+    const codexConfig = toObjectRecord(params.config);
+    const customConfig = this.deps.customCodexConfig;
+    if (customConfig && codexConfig) {
+      const metadata = toObjectRecord(
+        await client.request("thread/read", {
+          threadId: threadId,
+          includeTurns: false,
+        }),
+      );
+      const savedProvider = toObjectRecord(metadata?.thread)?.modelProvider;
+      // Use the thread's provider when it belongs to this custom provider.
+      // Keep the explicit selection for other threads so Codex can reject a mismatch.
+      const provider =
+        typeof savedProvider === "string" &&
+        Object.hasOwn(customConfig.model_providers, savedProvider)
+          ? savedProvider
+          : customConfig.model_provider;
+      params.modelProvider = provider;
+      codexConfig.model_provider = provider;
+    }
+  }
+
   private async ensureThreadLoaded(): Promise<void> {
     if (!this.client || !this.currentThreadId) return;
     const wasDeferred = this.nativeThreadDeferred;
@@ -5245,10 +5700,12 @@ export class CodexAppServerAgentSession implements AgentSession {
       const loaded = toObjectRecord(await this.client.request("thread/loaded/list", {}));
       const ids = Array.isArray(loaded?.data) ? loaded.data : [];
       if (!ids.includes(this.currentThreadId)) {
+        await this.selectLoadedThreadModelProvider(this.client, this.currentThreadId, params);
         const response = await this.client.request("thread/resume", params);
         this.rememberResolvedSandboxPolicy(response);
         this.rememberRestoredCollaborationMode(response);
         this.restoreActiveTurn(response);
+        this.applyImportedThreadSettings(response);
       } else if (!this.runtimeInitialized && this.resumeHandle) {
         const latest = await readCodexLatestTurn(this.client, this.currentThreadId);
         if (latest.latestStatus === "running" && latest.lastTurnId) {
@@ -5271,6 +5728,7 @@ export class CodexAppServerAgentSession implements AgentSession {
         this.rememberResolvedSandboxPolicy(response);
         this.restoreActiveTurn(response);
         this.rememberRestoredCollaborationMode(response);
+        this.applyImportedThreadSettings(response);
         this.logger.info({ threadId }, "Unarchived Codex thread to restore active Paseo agent");
       } else {
         this.logger.warn({ error, threadId }, "Failed to resume persisted Codex thread");
@@ -5308,6 +5766,26 @@ export class CodexAppServerAgentSession implements AgentSession {
     this.activeForegroundTurnId = turnId;
   }
 
+  private applyImportedThreadSettings(response: unknown): void {
+    if (!this.readImportedSettings) return;
+
+    const thread = toObjectRecord(response);
+    if (!this.config.model && typeof thread?.model === "string" && thread.model) {
+      this.config.model = thread.model;
+    }
+    if (typeof thread?.reasoningEffort === "string") {
+      this.config.thinkingOptionId ??= normalizeCodexThinkingOptionId(thread.reasoningEffort);
+    }
+
+    const mode = this.restoredCollaborationMode?.mode;
+    if (mode === "plan" || mode === "default") {
+      const planMode = mode === "plan";
+      this.providerOptions = { ...this.providerOptions, plan_mode: planMode };
+      this.openOptionsPatch = { ...this.openOptionsPatch, plan_mode: planMode };
+      this.setPlanMode(planMode);
+    }
+  }
+
   private parseSlashCommandInput(text: string): { commandName: string; args?: string } | null {
     const trimmed = text.trim();
     if (!trimmed.startsWith("/") || trimmed.length <= 1) {
@@ -5335,12 +5813,12 @@ export class CodexAppServerAgentSession implements AgentSession {
       return null;
     }
     const parsed = this.parseSlashCommandInput(prompt);
-    if (!parsed) {
+    if (!parsed || !parsed.commandName.startsWith("prompts:")) {
       return null;
     }
     try {
-      const commands = await this.listCommands();
-      return commands.some((command) => command.name === parsed.commandName) ? parsed : null;
+      const prompts = await listCodexCustomPrompts(this.codexHome);
+      return prompts.some((command) => command.name === parsed.commandName) ? parsed : null;
     } catch (error) {
       this.logger.warn(
         { err: error, commandName: parsed.commandName },
@@ -5354,31 +5832,30 @@ export class CodexAppServerAgentSession implements AgentSession {
     commandName: string,
     args?: string,
   ): Promise<CodexPromptInput> {
-    if (commandName.startsWith("prompts:")) {
-      const promptName = commandName.slice("prompts:".length);
-      const promptPath = path.join(this.codexHome, "prompts", `${promptName}.md`);
-      const raw = await fs.readFile(promptPath, "utf8");
-      const parsed = parseFrontMatter(raw);
-      return expandCodexCustomPrompt(parsed.body, args);
+    const promptName = commandName.slice("prompts:".length);
+    const promptPath = path.join(this.codexHome, "prompts", `${promptName}.md`);
+    const raw = await fs.readFile(promptPath, "utf8");
+    const parsed = parseFrontMatter(raw);
+    const resolvedArgs = args ? await this.resolveMentionedSkills(args) : null;
+    const expandedArgs =
+      resolvedArgs && resolvedArgs.skills.length > 0 && Array.isArray(resolvedArgs.prompt)
+        ? (resolvedArgs.prompt.find((block) => block.type === "text")?.text ?? args)
+        : args;
+    const expandedBody = expandCodexCustomPrompt(parsed.body, expandedArgs);
+    if (!resolvedArgs || resolvedArgs.skills.length === 0) {
+      return expandedBody;
     }
+    return [...resolvedArgs.skills, { type: "text", text: expandedBody }];
+  }
 
-    if (this.connectionState === "disconnected") {
-      await this.connect();
-    } else {
-      await this.loadSkills();
+  private async resolveMentionedSkills(
+    prompt: AgentPromptInput,
+  ): Promise<ResolvedCodexSkillMentions> {
+    if (!hasCodexSkillMentionCandidate(prompt)) {
+      return { skills: [], prompt };
     }
-    const skill = this.cachedSkills?.find((entry) => entry.name === commandName);
-    if (skill) {
-      const trimmedArgs = args?.trim() ?? "";
-      const text = trimmedArgs ? `$${skill.name} ${trimmedArgs}` : `$${skill.name}`;
-      const input: CodexPromptContentBlock[] = [
-        { type: "skill", name: skill.name, path: skill.path },
-        { type: "text", text },
-      ];
-      return input;
-    }
-
-    return args ? `$${commandName} ${args}` : `$${commandName}`;
+    await this.loadSkills();
+    return resolveCodexSkillMentions(prompt, this.cachedSkills ?? []);
   }
 
   private async buildTurnStartParams(
@@ -5410,10 +5887,10 @@ export class CodexAppServerAgentSession implements AgentSession {
     }
     params.serviceTier = this.serviceTier ?? "default";
     if (this.resolvedCollaborationMode) {
-      params.collaborationMode = {
-        mode: this.resolvedCollaborationMode.mode,
-        settings: this.resolvedCollaborationMode.settings,
-      };
+      const { mode, settings } = this.resolvedCollaborationMode;
+      // Codex requires a model in collaboration settings even after the preference is cleared.
+      const model = settings.model ?? (await this.resolveModelAndThinking()).model;
+      params.collaborationMode = { mode, settings: { ...settings, model } };
     }
     if (this.config.cwd) {
       params.cwd = this.config.cwd;
@@ -5574,10 +6051,19 @@ export class CodexAppServerAgentSession implements AgentSession {
         throw new Error("Codex client not initialized");
       }
 
-      const slashCommand = await this.resolveSlashCommandInvocation(prompt);
-      const effectivePrompt = slashCommand
-        ? await this.buildCommandPromptInput(slashCommand.commandName, slashCommand.args)
-        : prompt;
+      const isLiteralFollowUp =
+        typeof prompt === "string" &&
+        this.pendingLiteralFollowUpPrompt !== null &&
+        prompt === this.pendingLiteralFollowUpPrompt;
+      this.pendingLiteralFollowUpPrompt = null;
+
+      let effectivePrompt: CodexPromptInput = prompt;
+      if (!isLiteralFollowUp) {
+        const slashCommand = await this.resolveSlashCommandInvocation(prompt);
+        effectivePrompt = slashCommand
+          ? await this.buildCommandPromptInput(slashCommand.commandName, slashCommand.args)
+          : (await this.resolveMentionedSkills(prompt)).prompt;
+      }
 
       if (this.currentThreadId) {
         await this.ensureThreadLoaded();
@@ -5617,38 +6103,21 @@ export class CodexAppServerAgentSession implements AgentSession {
       if (pendingStart.cancelRequested) {
         throw new AgentTurnStartCanceledError();
       }
-      const response = await this.client.request(
+      const turnStartResponse = await this.client.request(
         "turn/start",
         turnStart.params,
         TURN_START_TIMEOUT_MS,
       );
-      const acceptedTurn = toObjectRecord(toObjectRecord(response)?.turn);
-      // Input can join an existing turn without another turn/started notification.
-      // Identify it without resetting any state already populated by streamed events.
-      if (
-        this.pendingForegroundTurnIdentification?.foregroundTurnId === turnId &&
-        typeof acceptedTurn?.id === "string"
-      ) {
-        this.currentTurnId = acceptedTurn.id;
-        this.pendingForegroundTurnIdentification.resolve(acceptedTurn.id);
-        this.pendingForegroundTurnIdentification = null;
-        this.emitEvent({ type: "turn_started", provider: CODEX_PROVIDER, turnId: acceptedTurn.id });
-        if (!this.savedCurrentThreadId()) {
-          // A join may have no start notification to establish persistence.
-          void this.recoverPersistence().catch((err: unknown) => {
-            this.logger.debug(
-              { err },
-              "Could not verify Codex thread persistence after turn start",
-            );
-          });
-        }
-      }
+      this.recordAcceptedTurnResponse(turnId, turnStartResponse);
       return { turnId };
     } catch (error) {
       this.pendingForegroundTurnIdentification?.resolve(null);
       this.pendingForegroundTurnIdentification = null;
       this.activeForegroundTurnId = null;
       this.activeClientMessageId = null;
+      if (pendingStart.cancelRequested && !(error instanceof AgentTurnStartCanceledError)) {
+        throw new AgentTurnStartCanceledError();
+      }
       throw error;
     } finally {
       if (this.pendingForegroundStart === pendingStart) {
@@ -5658,16 +6127,65 @@ export class CodexAppServerAgentSession implements AgentSession {
     }
   }
 
-  async steerActiveTurn(
+  private recordAcceptedTurnResponse(turnId: string, turnStartResponse: unknown): void {
+    const acceptedTurn = toObjectRecord(toObjectRecord(turnStartResponse)?.turn);
+    // Input can join an existing turn without another turn/started notification.
+    // Identify it without resetting any state already populated by streamed events.
+    if (
+      this.pendingForegroundTurnIdentification?.foregroundTurnId === turnId &&
+      typeof acceptedTurn?.id === "string"
+    ) {
+      this.currentTurnId = acceptedTurn.id;
+      this.pendingForegroundTurnIdentification.resolve(acceptedTurn.id);
+      this.pendingForegroundTurnIdentification = null;
+      this.emitEvent({ type: "turn_started", provider: CODEX_PROVIDER, turnId: acceptedTurn.id });
+      if (!this.savedCurrentThreadId()) {
+        // A join may have no start notification to establish persistence.
+        void this.recoverPersistence().catch((err: unknown) => {
+          this.logger.debug({ err }, "Could not verify Codex thread persistence after turn start");
+        });
+      }
+    }
+  }
+
+  private async canSteerPrompt(
     prompt: AgentPromptInput,
-    options: SteerActiveTurnOptions,
-  ): Promise<SteerResult> {
+    admission: {
+      client: CodexAppServerClientLike;
+      threadId: string;
+      nativeTurnId: string;
+      foregroundTurnId: string;
+    },
+  ): Promise<boolean> {
+    if (this.tryHandleOutOfBand(prompt)) {
+      return false;
+    }
+    if (await this.resolveSlashCommandInvocation(prompt)) {
+      return false;
+    }
+    if (!this.matchesSteerAdmission(admission)) {
+      return false;
+    }
+    // Codex app-server only resolves skills at turn start (turn/steer ignores skill items and
+    // $skill mentions), so fall back to turn replacement whenever a steered prompt mentions a skill.
+    if ((await this.resolveMentionedSkills(prompt)).skills.length > 0) {
+      return false;
+    }
+    return this.matchesSteerAdmission(admission);
+  }
+
+  private async resolveSteerAdmission(expectedTurnId: string): Promise<{
+    client: CodexAppServerClientLike;
+    threadId: string;
+    nativeTurnId: string;
+    foregroundTurnId: string;
+  } | null> {
     const client = this.client;
     const threadId = this.currentThreadId;
     let nativeTurnId = this.currentTurnId;
     const foregroundTurnId = this.activeForegroundTurnId;
-    if (!client || !threadId || foregroundTurnId !== options.expectedTurnId) {
-      return { status: "unavailable" };
+    if (!client || !threadId || foregroundTurnId !== expectedTurnId) {
+      return null;
     }
     const pendingIdentification = this.pendingForegroundTurnIdentification;
     // The start acknowledgement precedes the notification that identifies the native
@@ -5675,23 +6193,29 @@ export class CodexAppServerAgentSession implements AgentSession {
     if (!nativeTurnId && pendingIdentification?.foregroundTurnId === foregroundTurnId) {
       nativeTurnId = await pendingIdentification.promise;
     }
-    if (!nativeTurnId) {
-      return { status: "unavailable" };
-    }
-    if (await this.resolveSlashCommandInvocation(prompt)) return { status: "unavailable" };
-    if (!this.matchesSteerAdmission({ client, threadId, nativeTurnId, foregroundTurnId })) {
-      return { status: "unavailable" };
-    }
+    return nativeTurnId ? { client, threadId, nativeTurnId, foregroundTurnId } : null;
+  }
+
+  private async submitTurnSteer(
+    prompt: AgentPromptInput,
+    options: SteerActiveTurnOptions,
+    admission: {
+      client: CodexAppServerClientLike;
+      threadId: string;
+      nativeTurnId: string;
+      foregroundTurnId: string;
+    },
+  ): Promise<SteerResult> {
     const input = await this.buildUserInput(prompt);
-    if (!this.matchesSteerAdmission({ client, threadId, nativeTurnId, foregroundTurnId })) {
+    if (!this.matchesSteerAdmission(admission)) {
       return { status: "unavailable" };
     }
     try {
-      const response = await client.request(
+      const response = await admission.client.request(
         "turn/steer",
         {
-          threadId,
-          expectedTurnId: nativeTurnId,
+          threadId: admission.threadId,
+          expectedTurnId: admission.nativeTurnId,
           input,
           ...(options.clientMessageId ? { clientUserMessageId: options.clientMessageId } : {}),
         },
@@ -5700,7 +6224,7 @@ export class CodexAppServerAgentSession implements AgentSession {
       const record = toObjectRecord(response);
       const turn = record ? toObjectRecord(record.turn) : null;
       const acknowledgedTurnId = nonEmptyString(record?.turnId) ?? nonEmptyString(turn?.id);
-      if (acknowledgedTurnId !== nativeTurnId) {
+      if (acknowledgedTurnId !== admission.nativeTurnId) {
         throw new Error("Codex returned an invalid steer acknowledgement");
       }
       if (options.clearPendingPermissions) {
@@ -5711,6 +6235,17 @@ export class CodexAppServerAgentSession implements AgentSession {
       if (isDefinitiveCodexSteerRejection(error)) return { status: "unavailable" };
       throw error;
     }
+  }
+
+  async steerActiveTurn(
+    prompt: AgentPromptInput,
+    options: SteerActiveTurnOptions,
+  ): Promise<SteerResult> {
+    const admission = await this.resolveSteerAdmission(options.expectedTurnId);
+    if (!admission || !(await this.canSteerPrompt(prompt, admission))) {
+      return { status: "unavailable" };
+    }
+    return this.submitTurnSteer(prompt, options, admission);
   }
 
   private matchesSteerAdmission(admission: {
@@ -5778,6 +6313,11 @@ export class CodexAppServerAgentSession implements AgentSession {
           : { index, turnId: this.userMessageProviderTurnIds.get(messageId) ?? null };
       },
       count: () => this.userMessageTurnIds.length,
+      list: () =>
+        this.userMessageTurnIds.map((messageId) => ({
+          messageId,
+          turnId: this.userMessageProviderTurnIds.get(messageId) ?? null,
+        })),
     };
   }
 
@@ -5811,8 +6351,62 @@ export class CodexAppServerAgentSession implements AgentSession {
         provider: CODEX_PROVIDER,
         item: entry.item,
         timestamp: entry.timestamp,
+        ...(entry.providerTurnId ? { turnId: entry.providerTurnId } : {}),
       };
     }
+  }
+
+  async *streamHistoryForReconciliation(): AsyncGenerator<AgentStreamEvent> {
+    if (!this.historyPending) {
+      await this.withHistoryClient((client) => this.loadPersistedHistory(client));
+    }
+    yield* this.streamHistory();
+  }
+
+  async readHistoryPromptPages(visitPage: (items: readonly AgentTimelineItem[]) => void) {
+    const threadId = this.savedCurrentThreadId();
+    if (!threadId) return;
+    await this.withHistoryClient(async (client) => {
+      for await (const history of this.readNativeHistoryPages(client, threadId)) {
+        const prompts: AgentTimelineItem[] = [];
+        for await (const { item } of history.items) {
+          const record = toObjectRecord(item);
+          if (
+            !record ||
+            normalizeCodexThreadItemType(nonEmptyString(record.type) ?? undefined) !== "userMessage"
+          )
+            continue;
+          const prompt = mapCodexThreadUserMessageItem(record, true);
+          if (prompt) prompts.push(limitAgentTimelineItemContent(prompt));
+        }
+        visitPage(prompts.toReversed());
+      }
+    });
+  }
+
+  private async *readNativeHistoryPages(client: CodexAppServerClientLike, threadId: string) {
+    const metadata = await readCodexHistoryMetadata(client, threadId);
+    const seen = new Set<string>();
+    let cursor: CodexHistoryCursor | undefined;
+    let inventory: Awaited<ReturnType<typeof openCodexHistory>>["turnInventory"] | undefined;
+    do {
+      const history = await openCodexHistory(
+        client,
+        threadId,
+        undefined,
+        cursor,
+        metadata,
+        inventory,
+      );
+      inventory = history.turnInventory;
+      yield history;
+      cursor = history.nextCursor ?? undefined;
+      if (cursor) {
+        const position = JSON.stringify(cursor);
+        if (seen.has(position)) throw new Error("Codex rewind history cursor did not advance");
+        seen.add(position);
+      }
+    } while (cursor);
   }
 
   async getRuntimeInfo(): Promise<AgentRuntimeInfo> {
@@ -6122,10 +6716,16 @@ export class CodexAppServerAgentSession implements AgentSession {
     let followUpPrompt = prepared.prompt;
     const expectedTurnId = this.activeForegroundTurnId;
     if (prepared.prompt && expectedTurnId) {
-      const result = await this.steerActiveTurn(prepared.prompt, {
-        expectedTurnId,
-        clientMessageId: randomUUID(),
-      });
+      // Async question answers are structured replies to the active turn, not composer slash
+      // prompts, so steer them directly without composer command/skill interception.
+      const admission = await this.resolveSteerAdmission(expectedTurnId);
+      const result = admission
+        ? await this.submitTurnSteer(
+            prepared.prompt,
+            { expectedTurnId, clientMessageId: randomUUID() },
+            admission,
+          )
+        : { status: "unavailable" as const };
       if (result.status !== "accepted") {
         throw new Error("The active Codex turn changed. Retry sending your answer.");
       }
@@ -6138,7 +6738,11 @@ export class CodexAppServerAgentSession implements AgentSession {
       requestId,
       resolution: response,
     });
-    return followUpPrompt ? { followUpPrompt } : undefined;
+    if (followUpPrompt) {
+      this.pendingLiteralFollowUpPrompt = followUpPrompt;
+      return { followUpPrompt };
+    }
+    return undefined;
   }
 
   private handlePlanPermissionResponse(params: {
@@ -6157,6 +6761,7 @@ export class CodexAppServerAgentSession implements AgentSession {
 
     this.resolvePlanPermission(requestId, response);
     if (followUpPrompt) {
+      this.pendingLiteralFollowUpPrompt = followUpPrompt;
       return { followUpPrompt };
     }
   }
@@ -6232,15 +6837,23 @@ export class CodexAppServerAgentSession implements AgentSession {
     } else {
       fallbackName = pendingRequest.name;
     }
+    const error = { message: response.message ?? "Permission denied" };
+    // Codex settles a declined command or patch under its own item id; denying on that id
+    // keeps one row instead of a second one for the permission.
+    const itemId = pendingRequest.metadata?.itemId;
+    if (typeof itemId === "string") {
+      this.deniedItemErrors.set(itemId, error);
+    }
     this.emitEvent({
       type: "timeline",
       provider: CODEX_PROVIDER,
       item: {
         type: "tool_call",
-        callId: requestId,
+        callId: typeof itemId === "string" ? itemId : requestId,
         name: fallbackName,
+        ...(pendingRequest.mcp ? { mcp: pendingRequest.mcp } : {}),
         status: "failed",
-        error: { message: response.message ?? "Permission denied" },
+        error,
         detail: pendingRequest.detail ?? {
           type: "unknown",
           input: pendingRequest.input ?? null,
@@ -6280,13 +6893,17 @@ export class CodexAppServerAgentSession implements AgentSession {
         mcpServers: this.config.mcpServers,
         asyncQuestions: this.asyncQuestions.serialize(),
         deferredSubagentTurns: Object.fromEntries(this.deferredSubagentTurns),
-        historyState: {
-          cursors: Object.fromEntries(this.olderHistoryCursors),
-          userTurns: this.userMessageTurnIds.map((id) => [
-            id,
-            this.userMessageProviderTurnIds.get(id) ?? null,
-          ]),
-        },
+        ...(this.historyIndexed
+          ? {
+              historyState: {
+                cursors: Object.fromEntries(this.olderHistoryCursors),
+                userTurns: this.userMessageTurnIds.map((id) => [
+                  id,
+                  this.userMessageProviderTurnIds.get(id) ?? null,
+                ]),
+              },
+            }
+          : {}),
         ...(this.instructionSnapshot.describe(threadId)
           ? { paseoInstructionReceipt: this.instructionSnapshot.describe(threadId) }
           : {}),
@@ -6327,48 +6944,110 @@ export class CodexAppServerAgentSession implements AgentSession {
       : null;
   }
 
-  async revertConversation(input: { messageId: string }): Promise<void> {
-    await this.connect();
-    if (!this.client) {
-      throw new Error("Codex client is not initialized");
-    }
-    if (this.currentThreadId) {
-      await this.ensureThreadLoaded();
-    } else {
-      await this.ensureThread();
-    }
-    await this.ensureHistoryIndexed();
-
-    await revertCodexConversation({
-      client: this.client,
-      threadId: this.currentThreadId,
-      messageId: input.messageId,
-      cwd: this.config.cwd ?? null,
-      model: this.config.model ?? null,
-      serviceTier: this.serviceTier,
-      config: this.buildCodexInnerConfig(),
-      developerInstructions: this.threadDeveloperInstructions(),
-      userMessageTurns: this.codexUserMessageTurns(),
-      threadRollbackAvailable: this.threadRollbackAvailable,
-      setThreadId: async (threadId) => {
-        await this.instructionSnapshot.apply(
-          threadId,
-          this.client!.request.bind(this.client),
-          this.supportsInstructionSnapshots,
+  async revertConversation(input: { messageId: string }): Promise<ConversationRewindResult> {
+    let threadBefore: string | null;
+    let client: CodexAppServerClient;
+    let discardedTurnIds: string[] | undefined;
+    try {
+      await this.connect();
+      if (!this.client) {
+        throw new Error("Codex client is not initialized");
+      }
+      if (this.currentThreadId) {
+        await this.ensureThreadLoaded();
+      } else {
+        await this.ensureThread();
+      }
+      await this.ensureRewindTargetIndexed(input.messageId);
+      threadBefore = this.currentThreadId;
+      client = this.client;
+      const unboundQuestions = this.asyncQuestions.unboundPendingItemIds();
+      if (threadBefore && (unboundQuestions.size || this.asyncQuestions.hasTrackedTurns())) {
+        discardedTurnIds = await this.readDiscardedTurnIds(
+          client,
+          threadBefore,
+          input.messageId,
+          unboundQuestions,
         );
-        this.currentThreadId = threadId;
-        this.persistedHistory = [];
-        this.historyPending = false;
-        await this.loadPersistedHistory(this.client);
-        // Codex writes a forked thread's rollout when it forks it, even before any turn.
-        this.savedThreadId = threadId;
-        this.cachedRuntimeInfo = null;
-        this.reconcileAsyncQuestionsAfterRewind(this.persistedHistory);
-      },
-    });
+      }
+    } catch (error) {
+      throw RewindNotAppliedError.from(error);
+    }
+
+    // The rewind forks; the thread it started from stays as it was. It happened once this session
+    // continues the fork.
+    let failure: unknown = null;
+    let cut: ConversationRewindCut | null = null;
+    try {
+      cut = await revertCodexConversation({
+        client,
+        threadId: threadBefore,
+        messageId: input.messageId,
+        cwd: this.config.cwd ?? null,
+        model: this.config.model ?? null,
+        serviceTier: this.serviceTier,
+        config: this.buildCodexInnerConfig(),
+        developerInstructions: this.threadDeveloperInstructions(),
+        userMessageTurns: this.codexUserMessageTurns(),
+        threadRollbackAvailable: this.threadRollbackAvailable,
+        setThreadId: async (threadId) => {
+          await this.instructionSnapshot.apply(
+            threadId,
+            client.request.bind(client),
+            this.supportsInstructionSnapshots,
+          );
+          this.currentThreadId = threadId;
+          this.runningShellTurnIds.clear();
+          // Codex writes a forked thread's rollout when it forks it, even before any turn.
+          this.savedThreadId = threadId;
+          this.cachedRuntimeInfo = null;
+          this.historyIndexed = false;
+          this.resetCodexUserMessageTurns();
+          this.olderHistoryCursors.clear();
+          this.deferredSubagentTurns.clear();
+          this.persistedHistory = [];
+          this.persistedProviderSubagentEvents = [];
+          this.historyPending = false;
+        },
+      });
+    } catch (error) {
+      failure = error;
+    }
+    if (this.currentThreadId === threadBefore) {
+      throw RewindNotAppliedError.from(
+        failure ?? new Error("Codex did not switch to the rewound thread"),
+      );
+    }
+    if (cut) {
+      if (discardedTurnIds) this.retireRewoundAsyncQuestions(discardedTurnIds);
+      try {
+        await this.loadPersistedHistory(client);
+      } catch (error) {
+        this.logger.warn({ err: error }, "Could not reload history after Codex rewind");
+      }
+    }
+    if (failure) {
+      this.logger.warn({ err: failure }, "Codex rewound the conversation but failed afterwards");
+    }
+    // A failure after the switch leaves what the fork kept unreported; the resumed history shows it.
+    return cut ?? { kind: "unreported" };
   }
 
   async interrupt(): Promise<void> {
+    this.activeInterrupt ??= this.interruptForegroundTurn().finally(() => {
+      this.activeInterrupt = null;
+    });
+    return this.activeInterrupt;
+  }
+
+  async forceInterrupt(): Promise<void> {
+    this.activeForceInterrupt ??= this.forceInterruptForegroundTurn().finally(() => {
+      this.activeForceInterrupt = null;
+    });
+    return this.activeForceInterrupt;
+  }
+
+  private async interruptForegroundTurn(): Promise<void> {
     const pendingStart = this.pendingForegroundStart;
     if (pendingStart) {
       pendingStart.cancelRequested = true;
@@ -6426,6 +7105,7 @@ export class CodexAppServerAgentSession implements AgentSession {
     const maxAttempts = params.maxAttempts ?? 2;
     let turnId = params.turnId;
     for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+      const canRetry = () => attempt + 1 < maxAttempts && Date.now() < deadline;
       const interruptedTurn = this.getTurnTerminalRecord(turnId);
       const requestedTurnId = turnId;
       try {
@@ -6447,14 +7127,14 @@ export class CodexAppServerAgentSession implements AgentSession {
           this.pendingInterruptRollover?.(null);
           return;
         }
-        if (activeTurnId && activeTurnId !== turnId) {
-          if (attempt + 1 < maxAttempts && Date.now() < deadline) {
+        if (activeTurnId !== turnId) {
+          if (canRetry()) {
             turnId = activeTurnId;
             continue;
           }
           throw new Error(`Codex active turn changed from ${turnId} to ${activeTurnId}`);
         }
-        if (attempt + 1 < maxAttempts && Date.now() < deadline) {
+        if (canRetry()) {
           const nextTurnId = await this.waitForInterruptRollover(turnId, deadline);
           if (nextTurnId) {
             turnId = nextTurnId;
@@ -6465,9 +7145,13 @@ export class CodexAppServerAgentSession implements AgentSession {
       } catch (error) {
         await this.pendingNotifications;
         if (interruptedTurn.finished) return;
+        if (params.client.isDisposed() || isCodexProcessExitError(error)) {
+          await this.retireClientAndSettleInterruptedTurn(params.client);
+          return;
+        }
         const actualTurnId = readCodexInterruptTurnMismatch(error);
         const resyncedTurnId = this.resyncNativeTurn(params, turnId, actualTurnId);
-        if (attempt + 1 < maxAttempts && resyncedTurnId && Date.now() < deadline) {
+        if (resyncedTurnId && canRetry()) {
           turnId = resyncedTurnId;
           continue;
         }
@@ -6480,6 +7164,57 @@ export class CodexAppServerAgentSession implements AgentSession {
         return;
       }
     }
+  }
+
+  private async forceInterruptForegroundTurn(): Promise<void> {
+    if (
+      !this.activeForegroundTurnId &&
+      !this.currentTurnId &&
+      !this.pendingForegroundStart &&
+      !this.pendingForegroundTurnIdentification &&
+      !this.connectionPromise
+    ) {
+      return;
+    }
+    if (this.pendingForegroundStart) {
+      this.pendingForegroundStart.cancelRequested = true;
+    }
+    this.connectAbort?.abort(new Error("Codex app-server force-stopped"));
+
+    const client = this.client;
+    if (client) {
+      this.logger.debug({ threadId: this.currentThreadId }, "Force-stopping Codex app-server");
+      await this.retireClientAndSettleInterruptedTurn(client);
+    }
+
+    if (this.pendingForegroundStart) {
+      await this.pendingForegroundStart.promise.catch(() => undefined);
+    }
+    if (this.connectionPromise) {
+      await this.connectionPromise.catch(() => undefined);
+    }
+    if (
+      !this.closed &&
+      !client &&
+      (this.activeForegroundTurnId !== null || this.currentTurnId !== null)
+    ) {
+      this.settleInterruptedTurn();
+    }
+  }
+
+  private async retireClientAndSettleInterruptedTurn(client: CodexAppServerClient): Promise<void> {
+    if (this.closed || this.client !== client) return;
+    await client.dispose();
+    if (this.closed || this.client !== client) return;
+    const cancelTurn = this.activeForegroundTurnId !== null || this.currentTurnId !== null;
+    this.retireDisconnectedClientState();
+    if (cancelTurn) this.settleInterruptedTurn();
+  }
+
+  private settleInterruptedTurn(): void {
+    this.clearPendingPermissions();
+    this.completePendingRootCompactions();
+    this.finishInterruptedTurn();
   }
 
   private currentInterruptTarget(interruptedTurn: { finished: boolean }): string | null {
@@ -6539,7 +7274,9 @@ export class CodexAppServerAgentSession implements AgentSession {
     if (this.connectionState === "history-ready") return true;
     const client = this.client;
     const threadId = this.currentThreadId;
-    if (!client || !threadId || !this.canReleaseIdleRuntime()) return false;
+    if (!threadId || !this.canReleaseIdleRuntime()) return false;
+    // Nothing remains to query after the app-server has exited. The close path still owns cleanup.
+    if (!client || client.isDisposed()) return true;
     if (!(await this.nativeRuntimeIsIdle(client, threadId))) return false;
     // A prompt, permission or notification can arrive during the asynchronous checks.
     return (
@@ -6683,10 +7420,12 @@ export class CodexAppServerAgentSession implements AgentSession {
     this.closed = true;
     this.pendingInterruptRollover?.(null);
     this.startupAbort.abort(this.createClosedError());
+    this.connectAbort?.abort(this.createClosedError());
     this.background.stop();
     this.clearPendingPermissions();
     this.pendingToolCallDetails.clear();
     this.pendingSubAgentNotificationsByThreadId.clear();
+    this.seedingOlderSubagents.clear();
     this.settleStreamRetry({ status: "canceled" });
     this.subscribers.clear();
     this.startupEvents = null;
@@ -6716,6 +7455,7 @@ export class CodexAppServerAgentSession implements AgentSession {
 
   private async disposeClient(): Promise<void> {
     this.background.stop();
+    this.runningShellTurnIds.clear();
     const client = this.client;
     this.connectionState = "disconnected";
     this.currentTurnId = null;
@@ -6946,7 +7686,9 @@ export class CodexAppServerAgentSession implements AgentSession {
     }
 
     if (!model || !thinkingOptionId) {
-      const modelResponse = toObjectRecord(await this.client.request("model/list", {}));
+      const modelResponse = toObjectRecord(
+        await readCodexModelPages((params) => this.client!.request("model/list", params)),
+      );
       const modelData = Array.isArray(modelResponse?.data) ? modelResponse.data : [];
       const models = modelData
         .map((m) => {
@@ -7095,7 +7837,20 @@ export class CodexAppServerAgentSession implements AgentSession {
   }
 
   private notifySubscribers(event: AgentStreamEvent): void {
-    const turnId = getAgentStreamEventTurnId(event) ?? this.activeForegroundTurnId;
+    let turnId = getAgentStreamEventTurnId(event) ?? this.activeForegroundTurnId;
+    if (
+      event.type === "timeline" &&
+      event.item.type === "tool_call" &&
+      event.item.detail.type === "shell"
+    ) {
+      const { callId, status } = event.item;
+      turnId = this.runningShellTurnIds.get(callId) ?? turnId;
+      if (status === "running" && turnId) {
+        this.runningShellTurnIds.set(callId, turnId);
+      } else {
+        this.runningShellTurnIds.delete(callId);
+      }
+    }
     const tagged = turnId ? { ...event, turnId } : event;
     if (this.startupEvents) {
       this.startupEvents.push(tagged);
@@ -7129,11 +7884,19 @@ export class CodexAppServerAgentSession implements AgentSession {
   private handleNotification(method: string, params: unknown): Promise<void> {
     // An image must exist before its event, and completion must follow that event.
     // Transport callbacks cannot await: the session owns their ordered drain.
+    const client = this.client;
     const next = this.pendingNotifications.then(() => {
-      return this.closed ? undefined : this.processNotification(method, params);
+      return this.closed || this.client !== client
+        ? undefined
+        : this.processNotification(method, params);
     });
     this.pendingNotifications = next.catch((error: unknown) => {
-      this.handleUnexpectedTermination(error instanceof Error ? error : new Error(String(error)));
+      const failure = error instanceof Error ? error : new Error(String(error));
+      if (!client) {
+        this.handleUnexpectedTermination(failure);
+        return;
+      }
+      return this.finishUnexpectedTermination(client, failure);
     });
     return this.pendingNotifications;
   }
@@ -7263,8 +8026,7 @@ export class CodexAppServerAgentSession implements AgentSession {
 
   private async dispatchParsedNotification(parsed: ParsedCodexNotification): Promise<void> {
     if (isCodexDeltaNotification(parsed)) {
-      this.handleCodexDeltaNotification(parsed);
-      return;
+      return this.dispatchDeltaNotification(parsed);
     }
     if (this.handleThreadStateNotification(parsed)) {
       return;
@@ -7332,6 +8094,7 @@ export class CodexAppServerAgentSession implements AgentSession {
     if (!threadId || !this.currentThreadId || threadId === this.currentThreadId) {
       return { kind: "root" };
     }
+    if (this.seedingOlderSubagents.has(threadId)) return { kind: "pending_sub_agent", threadId };
     const callId = this.subAgentCallIdByChildThreadId.get(threadId);
     return callId ? { kind: "sub_agent", callId } : { kind: "pending_sub_agent", threadId };
   }
@@ -7340,7 +8103,9 @@ export class CodexAppServerAgentSession implements AgentSession {
     threadId: string,
     parsed: ParsedCodexNotification,
   ): void {
-    let pending = this.pendingSubAgentNotificationsByThreadId.get(threadId);
+    let pending =
+      this.seedingOlderSubagents.get(threadId)?.notifications ??
+      this.pendingSubAgentNotificationsByThreadId.get(threadId);
     if (!pending) {
       if (this.pendingSubAgentNotificationsByThreadId.size >= MAX_PENDING_SUB_AGENT_THREADS) {
         const oldestThreadId = this.pendingSubAgentNotificationsByThreadId.keys().next().value;
@@ -7359,6 +8124,7 @@ export class CodexAppServerAgentSession implements AgentSession {
 
   private async replayPendingSubAgentNotifications(threadIds: readonly string[]): Promise<void> {
     for (const threadId of threadIds) {
+      if (this.seedingOlderSubagents.has(threadId)) continue;
       const pending = this.pendingSubAgentNotificationsByThreadId.get(threadId);
       if (!pending) {
         continue;
@@ -7372,6 +8138,104 @@ export class CodexAppServerAgentSession implements AgentSession {
         await this.dispatchSubAgentNotification(parsed, callId);
       }
     }
+  }
+
+  private beginOlderSubagentSeed(
+    threadId: string,
+    callId: string,
+    read?: CodexOlderHistoryRead,
+  ): void {
+    if (!read || this.seedingOlderSubagents.has(threadId)) return;
+    const knownCallId = this.subAgentCallIdByChildThreadId.get(threadId);
+    if (knownCallId && knownCallId !== callId) return;
+    const notifications = this.pendingSubAgentNotificationsByThreadId.get(threadId) ?? [];
+    this.pendingSubAgentNotificationsByThreadId.delete(threadId);
+    this.seedingOlderSubagents.set(threadId, { callId, notifications });
+    read.seedIds.add(threadId);
+  }
+
+  private releaseOlderSubagentSeed(threadId: string): void {
+    const seed = this.seedingOlderSubagents.get(threadId);
+    if (!seed) return;
+    this.seedingOlderSubagents.delete(threadId);
+    if (this.subAgentCallIdByChildThreadId.get(threadId) === seed.callId) {
+      this.subAgentCallIdByChildThreadId.delete(threadId);
+      this.subAgentCallsByCallId.get(seed.callId)?.childThreadIds.delete(threadId);
+    }
+    for (const event of seed.notifications) this.bufferPendingSubAgentNotification(threadId, event);
+  }
+
+  private async finishOlderSubagentSeed(
+    threadId: string,
+    entries: ImportedProviderSubagentHistory["entries"],
+  ): Promise<void> {
+    const seed = this.seedingOlderSubagents.get(threadId);
+    if (!seed || this.subAgentCallIdByChildThreadId.get(threadId) !== seed.callId) {
+      this.releaseOlderSubagentSeed(threadId);
+      return;
+    }
+    const { notifications: pending, callId } = seed;
+    const replies = new Map<string, SeededAssistantReply>();
+    for (const { item } of entries) {
+      if (item.type !== "assistant_message" || !item.messageId) continue;
+      replies.set(item.messageId, { remaining: item.text, visible: item.text });
+      this.upsertSubAgentChildItem(callId, item.messageId, item);
+    }
+    try {
+      while (pending.length && !this.closed) {
+        const batch = pending.splice(0);
+        const finals = new Set(
+          batch.flatMap((event) => {
+            const completion = readSeededAssistantCompletion(event);
+            const reply = completion ? replies.get(completion.id) : undefined;
+            return completion && reply && completion.text.startsWith(reply.visible)
+              ? [completion.id]
+              : [];
+          }),
+        );
+        for (const event of batch)
+          await this.replaySeededSubagentNotification(event, callId, replies, finals);
+      }
+    } finally {
+      this.seedingOlderSubagents.delete(threadId);
+    }
+    const state = this.subAgentCallsByCallId.get(callId);
+    if (state) this.emitProviderSubagentUpsert(threadId, state, state.toolCall.status);
+  }
+
+  private async replaySeededSubagentNotification(
+    event: ParsedCodexNotification,
+    callId: string,
+    replies: Map<string, SeededAssistantReply>,
+    finals: ReadonlySet<string>,
+  ): Promise<void> {
+    if (event.kind === "agent_message_delta") {
+      const reply = replies.get(event.itemId);
+      if (reply) {
+        if (finals.has(event.itemId)) return;
+        if (reply.remaining.startsWith(event.delta)) {
+          reply.remaining = reply.remaining.slice(event.delta.length);
+          return;
+        }
+        const delta = event.delta.startsWith(reply.remaining)
+          ? event.delta.slice(reply.remaining.length)
+          : event.delta;
+        reply.remaining = "";
+        this.pendingAgentMessages.set(event.itemId, reply.visible);
+        reply.visible += delta;
+        await this.dispatchSubAgentNotification({ ...event, delta }, callId);
+        return;
+      }
+    }
+    const completion = readSeededAssistantCompletion(event);
+    const reply = completion ? replies.get(completion.id) : undefined;
+    if (completion && reply) {
+      const { text } = completion;
+      if (!text.startsWith(reply.visible)) return;
+      reply.remaining = "";
+      reply.visible = text;
+    }
+    await this.dispatchSubAgentNotification(event, callId);
   }
 
   private handleThreadStateNotification(parsed: ParsedCodexNotification): boolean {
@@ -7647,6 +8511,12 @@ export class CodexAppServerAgentSession implements AgentSession {
       .filter((item): item is AgentTimelineItem => Boolean(item));
     const baseToolCall = {
       ...state.toolCall,
+      ...(state.legacySpawnCallId
+        ? {
+            callId: state.legacySpawnCallId,
+            metadata: { ...state.toolCall.metadata, codexLegacyChildCall: true },
+          }
+        : {}),
       detail: {
         ...state.toolCall.detail,
         ...(options?.subAgentType ? { subAgentType: options.subAgentType } : {}),
@@ -7688,9 +8558,19 @@ export class CodexAppServerAgentSession implements AgentSession {
     state: CodexSubAgentCallState,
     status: ToolCallTimelineItem["status"],
   ): void {
+    if (this.seedingOlderSubagents.has(childThreadId)) return;
+    const event = this.describeProviderSubagent(childThreadId, state, status);
+    if (event) this.emitEvent({ type: "provider_subagent", provider: CODEX_PROVIDER, event });
+  }
+
+  private describeProviderSubagent(
+    childThreadId: string,
+    state: CodexSubAgentCallState,
+    status: ToolCallTimelineItem["status"],
+  ): ImportedProviderSubagentHistory["descriptor"] | null {
     const detail = state.toolCall.detail;
     if (detail.type !== "sub_agent") {
-      return;
+      return null;
     }
     let providerStatus: "running" | "completed" | "failed" | "canceled" = "running";
     if (status === "completed") {
@@ -7700,25 +8580,22 @@ export class CodexAppServerAgentSession implements AgentSession {
     } else if (status === "canceled") {
       providerStatus = "canceled";
     }
-    this.emitEvent({
-      type: "provider_subagent",
-      provider: CODEX_PROVIDER,
-      event: {
-        type: "upsert",
-        id: childThreadId,
-        title: detail.subAgentType ?? "Codex subagent",
-        description: detail.description ?? null,
-        status: providerStatus,
-        toolCallId: state.callId,
-        parentSubagentId: state.parentSubagentId,
-      },
-    });
+    return {
+      type: "upsert",
+      id: childThreadId,
+      title: detail.subAgentType ?? "Codex subagent",
+      description: detail.description ?? null,
+      status: providerStatus,
+      toolCallId: state.legacySpawnCallId ?? state.callId,
+      parentSubagentId: state.parentSubagentId,
+    };
   }
 
   private emitProviderSubagentTimeline(
     childThreadId: string,
     item: AgentTimelineItem,
     timestamp?: string,
+    completeNativeReply?: true,
   ): void {
     this.emitEvent({
       type: "provider_subagent",
@@ -7728,6 +8605,7 @@ export class CodexAppServerAgentSession implements AgentSession {
         id: childThreadId,
         item,
         ...(timestamp ? { timestamp } : {}),
+        ...(completeNativeReply ? { completeNativeReply } : {}),
       },
     });
   }
@@ -7739,12 +8617,8 @@ export class CodexAppServerAgentSession implements AgentSession {
     const itemId = parsed.item.id;
     if (!parsed.threadId) return;
     if (timelineItem.type === "assistant_message" && itemId) {
-      const streamedText = this.pendingAgentMessages.get(itemId);
-      if (streamedText !== undefined) {
-        const suffix = this.buildMissingFinalTextSuffix(timelineItem, streamedText);
-        if (suffix) this.emitProviderSubagentTimeline(parsed.threadId, suffix);
-        return;
-      }
+      this.emitProviderSubagentTimeline(parsed.threadId, timelineItem, undefined, true);
+      return;
     }
     if (timelineItem.type === "reasoning" && itemId) {
       const streamedText = this.pendingReasoning.get(itemId)?.join("");
@@ -7755,6 +8629,14 @@ export class CodexAppServerAgentSession implements AgentSession {
       }
     }
     this.emitProviderSubagentTimeline(parsed.threadId, timelineItem);
+  }
+
+  private ownedChildReplyText(threadId: string | null, itemId: string): string | undefined {
+    const callId = this.getSubAgentCallIdForThread(threadId);
+    const item = callId
+      ? this.subAgentCallsByCallId.get(callId)?.childItems.get(itemId)
+      : undefined;
+    return item?.type === "assistant_message" ? item.text : undefined;
   }
 
   private emitStartedProviderSubagentItem(
@@ -7783,9 +8665,11 @@ export class CodexAppServerAgentSession implements AgentSession {
     itemId: string | undefined,
     timelineItem: AgentTimelineItem,
   ): void {
-    this.applyBufferedDeltaTextToTimelineItem(timelineItem, itemId);
-    if (itemId) this.upsertSubAgentChildItem(callId, itemId, timelineItem);
     if (itemId) {
+      // The completion sent to storage keeps the native text. The inline preview may use deltas.
+      const preview = { ...timelineItem };
+      this.applyBufferedDeltaTextToTimelineItem(preview, itemId);
+      this.upsertSubAgentChildItem(callId, itemId, preview);
       this.pendingAgentMessages.delete(itemId);
       this.pendingReasoning.delete(itemId);
       this.pendingCommandOutputDeltas.delete(itemId);
@@ -7832,12 +8716,40 @@ export class CodexAppServerAgentSession implements AgentSession {
     return Boolean(itemId && this.emittedItemCompletedIds.has(itemId));
   }
 
+  private async dispatchDeltaNotification(parsed: CodexDeltaNotification): Promise<void> {
+    if (
+      parsed.kind === "agent_message_delta" &&
+      this.lookupSavedRootReply &&
+      !this.getSubAgentCallIdForThread(parsed.threadId)
+    ) {
+      const foregroundTurnId = this.activeForegroundTurnId;
+      if (await this.isSavedRootReply(parsed.itemId)) return;
+      if (!this.ownsNotificationTurn(foregroundTurnId)) return;
+    }
+    this.handleCodexDeltaNotification(parsed);
+  }
+
+  private async isSavedRootReply(itemId: string): Promise<boolean> {
+    const cached = this.savedRootReplyByItem.get(itemId);
+    if (cached !== undefined) return cached;
+    if (!this.lookupSavedRootReply) return false;
+    const saved = await this.lookupSavedRootReply(itemId);
+    this.savedRootReplyByItem.set(itemId, saved);
+    return saved;
+  }
+
+  private assistantDeltaPrefix(threadId: string | null, itemId: string): string {
+    return (
+      this.pendingAgentMessages.get(itemId) ?? this.ownedChildReplyText(threadId, itemId) ?? ""
+    );
+  }
+
   private handleCodexDeltaNotification(
     parsed: CodexDeltaNotification,
     routedSubAgentCallId: string | null = null,
   ): void {
     if (parsed.kind === "agent_message_delta") {
-      const prev = this.pendingAgentMessages.get(parsed.itemId) ?? "";
+      const prev = this.assistantDeltaPrefix(parsed.threadId, parsed.itemId);
       const text = prev + parsed.delta;
       this.pendingAgentMessages.set(parsed.itemId, text);
       const subAgentCallId = this.getSubAgentCallIdForThread(parsed.threadId);
@@ -8027,9 +8939,8 @@ export class CodexAppServerAgentSession implements AgentSession {
     if (parsed.status === "failed") {
       this.emitFailedTurn(parsed);
     } else if (parsed.status === "interrupted") {
-      this.settleStreamRetry({ status: "canceled" });
-      this.dismissInterruptedAsyncQuestions();
-      this.emitEvent({ type: "turn_canceled", provider: CODEX_PROVIDER, reason: "interrupted" });
+      this.finishInterruptedTurn();
+      return;
     } else {
       this.settleStreamRetry({ status: "completed" });
       if (this.planModeEnabled && this.latestPlanResult?.text) {
@@ -8041,6 +8952,27 @@ export class CodexAppServerAgentSession implements AgentSession {
         usage: this.latestUsage,
       });
     }
+    this.clearForegroundTurn();
+  }
+
+  private finishInterruptedTurn(): void {
+    const turnId = this.activeForegroundTurnId ?? undefined;
+    this.settleStreamRetry({ status: "canceled" });
+    this.dismissInterruptedAsyncQuestions();
+    this.clearForegroundTurnFields();
+    this.emitEvent({
+      type: "turn_canceled",
+      provider: CODEX_PROVIDER,
+      reason: "interrupted",
+      turnId,
+    });
+  }
+
+  private clearForegroundTurn(): void {
+    this.clearForegroundTurnFields();
+  }
+
+  private clearForegroundTurnFields(): void {
     this.activeForegroundTurnId = null;
     this.activeClientMessageId = null;
     this.currentTurnId = null;
@@ -8111,9 +9043,11 @@ export class CodexAppServerAgentSession implements AgentSession {
     this.emittedExecCommandStartedCallIds.clear();
     this.emittedExecCommandCompletedCallIds.clear();
     this.pendingAgentMessages.clear();
+    this.savedRootReplyByItem.clear();
     this.pendingReasoning.clear();
     this.pendingCommandOutputDeltas.clear();
     this.pendingFileChangeOutputDeltas.clear();
+    this.deniedItemErrors.clear();
     this.pendingToolCallDetails.clear();
     this.pendingAssistantMessageBoundary = false;
     this.warnedIncompleteEditToolCallIds.clear();
@@ -8463,9 +9397,13 @@ export class CodexAppServerAgentSession implements AgentSession {
     }
   }
 
-  private receiveAsyncQuestion(threadId: string | null, item: unknown): void {
+  private receiveAsyncQuestion(
+    threadId: string | null,
+    turnId: string | null,
+    item: unknown,
+  ): void {
     if (threadId !== this.currentThreadId) return;
-    const request = this.asyncQuestions.receive(item);
+    const request = this.asyncQuestions.receive(item, turnId ?? undefined);
     if (request)
       this.emitEvent({ type: "permission_requested", provider: CODEX_PROVIDER, request });
   }
@@ -8484,13 +9422,52 @@ export class CodexAppServerAgentSession implements AgentSession {
     }
   }
 
-  private reconcileAsyncQuestionsAfterRewind(timeline: readonly PersistedTimelineEntry[]): void {
-    const retainedIds = new Set(
-      timeline.flatMap(({ item }) =>
-        item.type === "tool_call" && item.name === "request_user_input_async" ? [item.callId] : [],
-      ),
-    );
-    for (const requestId of this.asyncQuestions.retain(retainedIds)) {
+  private async readDiscardedTurnIds(
+    client: CodexAppServerClientLike,
+    threadId: string,
+    messageId: string,
+    unboundQuestions: ReadonlySet<string>,
+  ): Promise<string[]> {
+    const targetTurnId = this.userMessageProviderTurnIds.get(messageId);
+    if (!targetTurnId)
+      throw new Error("Cannot verify the native rewind boundary for pending questions");
+    let discardedTurnIds: string[] | undefined;
+    const questionTurns = new Map<string, string>();
+    for await (const history of this.readNativeHistoryPages(client, threadId)) {
+      if (!discardedTurnIds) {
+        const turns = history.turns;
+        const firstRemoved = turns.findIndex(({ id }) => id === targetTurnId);
+        if (firstRemoved < 0) throw new Error("The native rewind boundary is no longer available");
+        discardedTurnIds = turns.slice(firstRemoved).map(({ id }) => id);
+      }
+      if (!unboundQuestions.size) break;
+      for await (const { item, turnId } of history.items) {
+        const itemId = toObjectRecord(item)?.id;
+        if (
+          typeof itemId === "string" &&
+          unboundQuestions.has(itemId) &&
+          codexAsyncQuestionToTimeline(item)
+        ) {
+          const knownTurn = questionTurns.get(itemId);
+          if (knownTurn && knownTurn !== turnId) {
+            throw new Error("Cannot safely identify saved Codex questions before rewind");
+          }
+          questionTurns.set(itemId, turnId);
+        }
+      }
+      if (questionTurns.size === unboundQuestions.size) break;
+    }
+    if (!discardedTurnIds || questionTurns.size !== unboundQuestions.size) {
+      throw new Error(
+        "Restore the original Codex history to locate pending questions before rewind",
+      );
+    }
+    for (const [itemId, turnId] of questionTurns) this.asyncQuestions.rememberTurn(itemId, turnId);
+    return discardedTurnIds;
+  }
+
+  private retireRewoundAsyncQuestions(turnIds: readonly string[]): void {
+    for (const requestId of this.asyncQuestions.retireTurns(new Set(turnIds))) {
       this.emitEvent({
         type: "permission_resolved",
         provider: CODEX_PROVIDER,
@@ -8500,8 +9477,8 @@ export class CodexAppServerAgentSession implements AgentSession {
     }
   }
 
-  private ownsNotificationTurn(turnId: string | null): boolean {
-    return !this.closed && this.activeForegroundTurnId === turnId;
+  private ownsNotificationTurn(turnId: string | null, childCallId?: string | null): boolean {
+    return !this.closed && (Boolean(childCallId) || this.activeForegroundTurnId === turnId);
   }
 
   private async handleItemCompletedNotification(
@@ -8518,7 +9495,7 @@ export class CodexAppServerAgentSession implements AgentSession {
     if (parsed.item.id) {
       this.pendingToolCallDetails.delete(parsed.item.id);
     }
-    this.receiveAsyncQuestion(parsed.threadId, parsed.item);
+    this.receiveAsyncQuestion(parsed.threadId, parsed.turnId, parsed.item);
     if (this.isUserMessageItem(parsed.item)) {
       await this.handleUserMessageItem(parsed);
       return;
@@ -8536,7 +9513,7 @@ export class CodexAppServerAgentSession implements AgentSession {
       return;
     }
     const imageItems = await mcpToolResultImagesToTimeline(parsed.item);
-    if (!this.ownsNotificationTurn(foregroundTurnId)) return;
+    if (!this.ownsNotificationTurn(foregroundTurnId, childSubAgentCallId)) return;
     const registeredChildThreadIds =
       timelineItem.type === "tool_call"
         ? this.registerSubAgentToolCall({
@@ -8562,12 +9539,13 @@ export class CodexAppServerAgentSession implements AgentSession {
       await this.replayPendingSubAgentNotifications(registeredChildThreadIds);
       return;
     }
-    if (this.consumeStreamedTextCompletion(timelineItem, itemId)) {
+    const completedTextId = await this.consumeRootTextCompletion(timelineItem, itemId);
+    if (completedTextId) {
       if (timelineItem.type === "assistant_message") {
         this.pendingAssistantMessageBoundary = true;
       }
-      this.emittedItemCompletedIds.add(itemId);
-      this.emittedItemStartedIds.delete(itemId);
+      this.emittedItemCompletedIds.add(completedTextId);
+      this.emittedItemStartedIds.delete(completedTextId);
       await this.replayPendingSubAgentNotifications(registeredChildThreadIds);
       return;
     }
@@ -8582,6 +9560,7 @@ export class CodexAppServerAgentSession implements AgentSession {
         }
       }
       this.warnOnIncompleteEditToolCall(timelineItem, "item_completed", parsed.item);
+      this.keepDenialReason(timelineItem, itemId);
     }
     this.emitEvent({ type: "timeline", provider: CODEX_PROVIDER, item: timelineItem });
     if (timelineItem.type === "assistant_message") {
@@ -8596,30 +9575,58 @@ export class CodexAppServerAgentSession implements AgentSession {
       this.emittedItemStartedIds.delete(itemId);
       this.pendingCommandOutputDeltas.delete(itemId);
       this.pendingFileChangeOutputDeltas.delete(itemId);
+      this.deniedItemErrors.delete(itemId);
     }
     await this.replayPendingSubAgentNotifications(registeredChildThreadIds);
   }
 
-  private consumeStreamedTextCompletion(
+  // Codex settles a declined item without a reason; keep the one the user denied it with.
+  private keepDenialReason(
+    timelineItem: ToolCallTimelineItem,
+    itemId: string | null | undefined,
+  ): void {
+    const error = itemId ? this.deniedItemErrors.get(itemId) : undefined;
+    if (error && timelineItem.status === "failed") {
+      timelineItem.error = error;
+    }
+  }
+
+  private async consumeRootTextCompletion(
     timelineItem: AgentTimelineItem,
     itemId: string | null | undefined,
-  ): itemId is string {
-    if (!itemId) {
-      return false;
+  ): Promise<string | null> {
+    if (!itemId) return null;
+    const foregroundTurnId = this.activeForegroundTurnId;
+    if (
+      timelineItem.type === "assistant_message" &&
+      timelineItem.messageId &&
+      this.lookupSavedRootReply
+    ) {
+      const saved = await this.isSavedRootReply(itemId);
+      if (!this.ownsNotificationTurn(foregroundTurnId)) return itemId;
+      if (saved) {
+        this.emitEvent({
+          type: "timeline",
+          provider: CODEX_PROVIDER,
+          item: timelineItem,
+          completeNativeReply: true,
+        });
+        return itemId;
+      }
     }
     if (timelineItem.type === "assistant_message" && this.pendingAgentMessages.has(itemId)) {
       const streamedText = this.pendingAgentMessages.get(itemId) ?? "";
       this.pendingAgentMessages.delete(itemId);
       this.emitMissingFinalTextSuffix(timelineItem, streamedText);
-      return true;
+      return itemId;
     }
     if (timelineItem.type === "reasoning" && this.pendingReasoning.has(itemId)) {
       const streamedText = this.pendingReasoning.get(itemId)?.join("") ?? "";
       this.pendingReasoning.delete(itemId);
       this.emitMissingFinalTextSuffix(timelineItem, streamedText);
-      return true;
+      return itemId;
     }
-    return false;
+    return null;
   }
 
   private emitMissingFinalTextSuffix(
@@ -8708,6 +9715,7 @@ export class CodexAppServerAgentSession implements AgentSession {
     const timelineItem = await threadItemToTimeline(parsed.item, {
       includeUserMessage: false,
       cwd: this.config.cwd ?? null,
+      inFlight: true,
     });
     if (!timelineItem || timelineItem.type !== "tool_call") {
       return;
@@ -9112,6 +10120,7 @@ export class CodexAppServerAgentSession implements AgentSession {
         requestedSchema: z.unknown().optional(),
         url: z.string().optional(),
         elicitationId: z.string().optional(),
+        _meta: z.unknown().optional(),
       })
       .parse(params);
     if (parsed.mode === "url") {
@@ -9122,10 +10131,12 @@ export class CodexAppServerAgentSession implements AgentSession {
       return Promise.resolve({ action: "decline", content: null, _meta: null });
     }
     const requestId = `permission-${randomUUID()}`;
+    const mcp = readCodexMcpToolApproval(parsed.serverName, parsed._meta);
     const request: AgentPermissionRequest = {
       id: requestId,
       provider: CODEX_PROVIDER,
-      name: "CodexMcpElicitation",
+      name: mcp ? `${mcp.server}.${mcp.tool}` : "CodexMcpElicitation",
+      ...(mcp ? { mcp } : {}),
       kind: "tool",
       title: `MCP approval: ${parsed.serverName}`,
       description: parsed.message,
@@ -9148,6 +10159,17 @@ export class CodexAppServerAgentSession implements AgentSession {
       this.pendingPermissionHandlers.set(requestId, { resolve, kind: "mcp_elicitation" });
     });
   }
+}
+
+const CodexMcpToolApprovalMetaSchema = z.object({
+  codex_approval_kind: z.literal("mcp_tool_call"),
+  tool_name: z.string().min(1),
+});
+
+/** Codex asks to approve an MCP tool call as an elicitation from that server. */
+function readCodexMcpToolApproval(server: string, meta: unknown): McpToolIdentity | undefined {
+  const approval = CodexMcpToolApprovalMetaSchema.safeParse(meta).data;
+  return approval ? { server, tool: approval.tool_name } : undefined;
 }
 
 const CODEX_INSTALL_URL = "https://developers.openai.com/codex/cli";
@@ -9177,9 +10199,18 @@ const lookupLatestCodexRelease: LatestReleaseLookup = async ({ executablePath, s
   return tag.replace(/^rust-v/, "");
 };
 
+function isCodexCreateConfigUnattended(input: AgentCreateConfigUnattendedInput): boolean {
+  return (
+    isDefaultAgentCreateConfigUnattended(input) ||
+    input.config.providerOptions?.approval_policy === "never" ||
+    input.config.providerOptions?.sandbox_mode === "danger-full-access"
+  );
+}
+
 export class CodexAppServerAgentClient implements AgentClient {
   readonly provider = CODEX_PROVIDER;
   readonly capabilities = CODEX_APP_SERVER_CAPABILITIES;
+  readonly isCreateConfigUnattended = isCodexCreateConfigUnattended;
   readonly installation: AgentClientInstallation = {
     installUrl: CODEX_INSTALL_URL,
     updateUrl: CODEX_INSTALL_URL,
@@ -9227,16 +10258,23 @@ export class CodexAppServerAgentClient implements AgentClient {
   private async readInstalledCodex(signal: AbortSignal): Promise<InstalledCodex> {
     const installed = await this.resolveInstalledCommand();
     if (!installed) return { status: "not_installed" };
-    const output = await readCommandVersionOutput({
-      command: installed.command,
-      args: [...installed.args, "--version"],
-      env: this.runtimeSettings?.env,
-      signal,
-    });
+    const output = await this.readLaunchVersion(installed, signal);
     return {
       status: "installed",
       version: readCodexVersionLabel(output),
     };
+  }
+
+  private readLaunchVersion(
+    launch: CodexAppServerLaunchPrefix,
+    signal?: AbortSignal,
+  ): Promise<string> {
+    return readCommandVersionOutput({
+      command: launch.command,
+      args: [...launch.args, "--version"],
+      env: this.runtimeSettings?.env,
+      signal,
+    });
   }
 
   /** The command a session would launch, or null when Codex is not installed. */
@@ -9283,7 +10321,7 @@ export class CodexAppServerAgentClient implements AgentClient {
       this.goalsEnabledPromise = (async () => {
         try {
           const launchPrefix = await resolveCodexLaunchPrefix(this.runtimeSettings);
-          const versionOutput = await resolveBinaryVersion(launchPrefix.command);
+          const versionOutput = await this.readLaunchVersion(launchPrefix);
           const enabled = codexVersionAtLeast(versionOutput, CODEX_GOALS_MIN_VERSION);
           this.logger.trace(
             {
@@ -9315,7 +10353,14 @@ export class CodexAppServerAgentClient implements AgentClient {
     try {
       const launchPrefix = await resolveCodexLaunchPrefix(this.runtimeSettings);
       signal?.throwIfAborted();
-      const versionOutput = await resolveBinaryVersion(launchPrefix.command, signal);
+      const versionOutput = await this.readLaunchVersion(launchPrefix, signal).catch((error) => {
+        signal?.throwIfAborted();
+        if (!(error instanceof Error && "killed" in error && error.killed === true)) {
+          throw error;
+        }
+        // A slow startup probe can leave Auto-review missing until the next catalog refresh.
+        return this.readLaunchVersion(launchPrefix, signal);
+      });
       signal?.throwIfAborted();
       const enabled = codexVersionAtLeast(versionOutput, CODEX_AUTO_REVIEW_MIN_VERSION);
       this.logger.trace(
@@ -9354,17 +10399,21 @@ export class CodexAppServerAgentClient implements AgentClient {
         "provider.codex.spawn",
       );
       // Every spawn from this closure, including reconnects and startup retries, carries the wrap.
+      const detached = process.platform !== "win32";
       const child = processPort.spawn({
         command: launchPrefix.command,
         args,
         options: {
           wrap: options.wrap,
-          detached: process.platform !== "win32",
+          detached,
           stdio: ["pipe", "pipe", "pipe"],
           baseEnv: options.environment,
         },
       });
       assertChildWithPipes(child);
+      if (detached) {
+        ownedProcessGroupChildren.add(child);
+      }
       return child;
     };
   }
@@ -9412,7 +10461,10 @@ export class CodexAppServerAgentClient implements AgentClient {
       null,
       this.logger,
       async () => spawn(),
-      { ...this.sessionDeps(launchContext?.env), environment },
+      {
+        ...this.sessionDeps(launchContext?.env),
+        environment,
+      },
       options?.persistSession === false,
       goalsEnabled,
       autoReviewEnabled,
@@ -9429,6 +10481,22 @@ export class CodexAppServerAgentClient implements AgentClient {
     launchContext?: AgentLaunchContext,
     options?: AgentResumeSessionOptions,
   ): Promise<AgentSession> {
+    return this.openResumedSession({ handle, overrides, launchContext, options });
+  }
+
+  private async openResumedSession({
+    handle,
+    overrides,
+    launchContext,
+    options,
+    readImportedSettings = false,
+  }: {
+    handle: { sessionId: string; metadata?: Record<string, unknown> };
+    overrides?: Partial<AgentSessionConfig>;
+    launchContext?: AgentLaunchContext;
+    options?: AgentResumeSessionOptions;
+    readImportedSettings?: boolean;
+  }): Promise<AgentSession> {
     const storedConfig = (handle.metadata ?? {}) as Partial<AgentSessionConfig>;
     const merged: AgentSessionConfig = {
       ...storedConfig,
@@ -9450,7 +10518,10 @@ export class CodexAppServerAgentClient implements AgentClient {
       handle,
       this.logger,
       async () => spawn(),
-      { ...this.sessionDeps(launchContext?.env), environment },
+      {
+        ...this.sessionDeps(launchContext?.env),
+        environment,
+      },
       false,
       goalsEnabled,
       autoReviewEnabled,
@@ -9458,6 +10529,11 @@ export class CodexAppServerAgentClient implements AgentClient {
       options?.purpose ?? "interactive",
       options?.loadHistory !== false,
       options?.deferNativeResume === true,
+      {
+        readImportedSettings,
+        ownedChildren: options?.ownedChildren,
+        hasSavedRootReply: options?.hasSavedRootReply,
+      },
     );
     await session.connect();
     return session;
@@ -9489,13 +10565,9 @@ export class CodexAppServerAgentClient implements AgentClient {
       // unless told otherwise, lists only the provider its own config selects.
       // Include legacy custom ids, but keep Codex built-in sessions separate.
       const customProviderConfig = this.customProviderConfig();
-      let modelProviders: string[] | undefined;
-      if (customProviderConfig && this.deps.customProvider) {
-        modelProviders = [customProviderConfig.model_provider];
-        if (!CODEX_BUILTIN_MODEL_PROVIDER_IDS.has(this.deps.customProvider.id)) {
-          modelProviders.push(this.deps.customProvider.id);
-        }
-      }
+      const modelProviders = customProviderConfig
+        ? Object.keys(customProviderConfig.model_providers)
+        : undefined;
       const allThreads = await readCodexThreadWindow(client, this.logger, {
         limit: listLimit,
         cwd: options?.cwd,
@@ -9531,7 +10603,13 @@ export class CodexAppServerAgentClient implements AgentClient {
       provider: CODEX_PROVIDER,
       request: input,
       context,
-      resumeSession: this.resumeSession.bind(this),
+      resumeSession: (handle, config, launchContext) =>
+        this.openResumedSession({
+          handle,
+          overrides: config,
+          launchContext,
+          readImportedSettings: true,
+        }),
     });
     // The recent page need not contain the original prompt (or any user row).
     // Reuse the native title/preview already read with the history metadata.
@@ -9539,7 +10617,20 @@ export class CodexAppServerAgentClient implements AgentClient {
     if (!imported.config.title && typeof title === "string" && title.trim()) {
       imported.config.title = title;
     }
-    return imported;
+    try {
+      const runtime = await imported.session.getRuntimeInfo();
+      return {
+        ...imported,
+        config: {
+          ...imported.config,
+          model: runtime.model ?? imported.config.model,
+          thinkingOptionId: runtime.thinkingOptionId ?? imported.config.thinkingOptionId,
+        },
+      };
+    } catch (error) {
+      await imported.session.close();
+      throw error;
+    }
   }
 
   async getCatalogCacheKey(_options: FetchCatalogOptions): Promise<string> {
@@ -9593,8 +10684,10 @@ export class CodexAppServerAgentClient implements AgentClient {
       });
       if (!client) throw new Error("Codex app-server did not start");
 
-      const rawResponse = await runProviderRefreshActivity(context, "model/list", () =>
-        client!.request("model/list", {}),
+      const rawResponse = await readCodexModelPages((params) =>
+        runProviderRefreshActivity(context, "model/list", () =>
+          client!.request("model/list", params),
+        ),
       );
       const parsedResponse = CodexModelListResponseSchema.safeParse(rawResponse);
       const models = parsedResponse.success ? (parsedResponse.data.data ?? []) : [];
@@ -9618,6 +10711,10 @@ export class CodexAppServerAgentClient implements AgentClient {
       context?.signal.removeEventListener("abort", handleAbort);
       await dispose();
     }
+  }
+
+  nativeSessionStoreKey(): string {
+    return "codex:" + codexStartupStateDirKey(buildCodexAppServerEnv(this.runtimeSettings));
   }
 
   async archiveNativeSession(handle: AgentPersistenceHandle): Promise<void> {
@@ -9698,24 +10795,27 @@ function buildCodexModelDefinition(
   const defaultReasoningEffort = normalizeCodexThinkingOptionId(
     typeof model.defaultReasoningEffort === "string" ? model.defaultReasoningEffort : null,
   );
-  const resolvedDefaultReasoningEffort =
-    ctx.configuredDefaultThinkingOptionId ?? defaultReasoningEffort;
-
+  const { supportedReasoningEfforts } = model;
+  const configuredDefault = ctx.configuredDefaultThinkingOptionId;
   const thinkingById = buildCodexThinkingOptionMap(
-    model.supportedReasoningEfforts,
-    resolvedDefaultReasoningEffort,
-    ctx.configuredDefaultThinkingOptionId,
+    supportedReasoningEfforts,
+    supportedReasoningEfforts === undefined
+      ? (configuredDefault ?? defaultReasoningEffort)
+      : undefined,
+    configuredDefault,
   );
+  // Global config is a preference, not evidence that every model supports the effort.
+  // Older app servers can omit the list; an explicit empty list is not the same thing.
+  const defaultThinkingOptionId =
+    [configuredDefault, defaultReasoningEffort].find(
+      (effort) => effort !== undefined && thinkingById.has(effort),
+    ) ?? thinkingById.keys().next().value;
 
   const thinkingOptions = Array.from(thinkingById.values()).map((option) =>
     Object.assign({}, option, {
-      isDefault: option.id === resolvedDefaultReasoningEffort,
+      isDefault: option.id === defaultThinkingOptionId,
     }),
   );
-  const defaultThinkingOptionId =
-    resolvedDefaultReasoningEffort ??
-    thinkingOptions.find((option) => option.isDefault)?.id ??
-    thinkingOptions[0]?.id;
   const isDefaultModel = ctx.hasConfiguredDefaultModel
     ? model.id === ctx.configuredDefaultModelId
     : model.isDefault;

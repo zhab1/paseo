@@ -106,6 +106,7 @@ export class ImportedHistory {
         this.timeline.push({
           item: event.item,
           ...(event.timestamp ? { timestamp: event.timestamp } : {}),
+          ...(event.turnId ? { providerTurnId: event.turnId } : {}),
         });
         return;
       default:

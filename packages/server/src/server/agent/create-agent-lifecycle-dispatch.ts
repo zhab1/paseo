@@ -94,18 +94,14 @@ export class CreateAgentLifecycleDispatch {
         placement.githubPrNumber = target.prNumber;
         break;
     }
-    const base = target.mode === "branch-off" ? target.base : undefined;
-    return this.dependencies.createPaseoWorktreeWorkflow(
-      {
-        ...placement,
-        background: input.background,
-        callerWorkspaceId: input.callerWorkspaceId,
-        firstAgentContext: input.firstAgentContext,
-        paseoHome: this.dependencies.paseoHome,
-        worktreesRoot: this.dependencies.worktreesRoot,
-      },
-      base ? { resolveDefaultBranch: async () => base } : undefined,
-    );
+    return this.dependencies.createPaseoWorktreeWorkflow({
+      ...placement,
+      background: input.background,
+      callerWorkspaceId: input.callerWorkspaceId,
+      firstAgentContext: input.firstAgentContext,
+      paseoHome: this.dependencies.paseoHome,
+      worktreesRoot: this.dependencies.worktreesRoot,
+    });
   }
 
   registerAutoArchiveIfRequested(input: {
@@ -218,7 +214,6 @@ export class CreateAgentLifecycleDispatch {
       {
         scope: { kind: "workspace", workspaceId: createdWorktree.workspace.workspaceId },
         requestId: randomUUID(),
-        rollbackCreatedCheckout: options.agentId === null,
       },
     );
 

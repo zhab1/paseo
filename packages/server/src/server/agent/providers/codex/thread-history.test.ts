@@ -19,10 +19,7 @@ function agentItem(id: string, text: string) {
   return { type: "agentMessage", id, text };
 }
 
-async function openCodexThread(
-  thread: FakeCodexHistoryThread,
-  options?: FakeCodexHistoryOptions,
-): Promise<{ appServer: FakeCodexAppServer; session: AgentSession }> {
+function prepareCodexThread(thread: FakeCodexHistoryThread, options?: FakeCodexHistoryOptions) {
   const appServer = createFakeCodexAppServer(
     fakeCodexThreadHistory({ "saved-thread": thread }, options),
   );
@@ -44,8 +41,15 @@ async function openCodexThread(
   };
   internals.goalsEnabledPromise = Promise.resolve(false);
   internals.autoReviewEnabledPromise = Promise.resolve(false);
-  const session = await provider.resumeSession({ sessionId: "saved-thread" });
-  return { appServer, session };
+  return { appServer, open: () => provider.resumeSession({ sessionId: "saved-thread" }) };
+}
+
+async function openCodexThread(
+  thread: FakeCodexHistoryThread,
+  options?: FakeCodexHistoryOptions,
+): Promise<{ appServer: FakeCodexAppServer; session: AgentSession }> {
+  const { appServer, open } = prepareCodexThread(thread, options);
+  return { appServer, session: await open() };
 }
 
 async function readHistory(session: AgentSession): Promise<AgentStreamEvent[]> {
@@ -210,8 +214,8 @@ describe("Codex thread history", () => {
     appServer.assertNoErrors();
   });
 
-  test("an irreducibly oversized newest item returns a visible warning", async () => {
-    const { appServer, session } = await openCodexThread(
+  test("an irreducibly oversized newest item refuses the incomplete window", async () => {
+    const { appServer, open } = prepareCodexThread(
       {
         historyMode: "paginated",
         turns: [
@@ -220,86 +224,57 @@ describe("Codex thread history", () => {
       },
       { oversizedItemIds: ["huge"] },
     );
-    try {
-      expect(timelineItems(await readHistory(session))).toEqual([
-        {
-          type: "notification",
-          level: "warning",
-          message: "The rest of this Codex thread's history is too large to load.",
-        },
-      ]);
-      const sizes = historyRequests(appServer)
-        .filter((request) => request.method === "thread/items/list")
-        .map((request) => (request.params as { limit: number }).limit);
-      expect(sizes).toEqual([40, 20, 10, 5, 2, 1]);
-    } finally {
-      await session.close();
-    }
+    await expect(open()).rejects.toThrow(
+      "The rest of this Codex thread's history is too large to load.",
+    );
+    const sizes = historyRequests(appServer)
+      .filter((request) => request.method === "thread/items/list")
+      .map((request) => (request.params as { limit: number }).limit);
+    expect(sizes).toEqual([40, 20, 10, 5, 2, 1]);
     appServer.assertNoErrors();
   });
 
-  test("a page too big to send retries smaller pages, then warns at the item that cannot fit", async () => {
+  test("retries smaller pages and refuses a partial window at the item that cannot fit", async () => {
     const answers = Array.from({ length: 120 }, (_, index) =>
       agentItem(`agent-${index}`, `Answer ${index}`),
     );
-    const { appServer, session } = await openCodexThread(
-      {
-        historyMode: "paginated",
-        turns: [
-          {
-            id: "turn-1",
-            items: [agentItem("huge", "never sent"), userItem("user-1", "One"), ...answers],
-          },
-          { id: "turn-2", items: [userItem("user-2", "Two")] },
-        ],
-      },
-      { oversizedItemIds: ["huge"] },
-    );
-    const loaded = [
-      {
-        type: "notification",
-        level: "warning",
-        message: "The rest of this Codex thread's history is too large to load.",
-      },
-      { type: "user_message", text: "One", messageId: "user-1" },
-      ...answers.map((answer) => ({
-        type: "assistant_message",
-        text: answer.text,
-        messageId: answer.id,
-      })),
-      { type: "user_message", text: "Two", messageId: "user-2" },
-    ];
-    try {
-      expect(timelineItems(await readHistory(session))).toEqual(loaded);
-      // Each oversized page retries the same cursor at half the size until it fits.
-      expect(
-        historyRequests(appServer)
-          .filter((request) => request.method === "thread/items/list")
-          .map((request) => (request.params as { limit: number }).limit),
-      ).toEqual([40, 40, 40, 40, 20, 10, 5, 2, 2, 1]);
-      // The oversized reply failed only its own request; a fresh resume recovers the same page.
-      const reopened = await openCodexThread(
+    const thread: FakeCodexHistoryThread = {
+      historyMode: "paginated",
+      turns: [
         {
-          historyMode: "paginated",
-          turns: [
-            {
-              id: "turn-1",
-              items: [agentItem("huge", "never sent"), userItem("user-1", "One"), ...answers],
-            },
-            { id: "turn-2", items: [userItem("user-2", "Two")] },
-          ],
+          id: "turn-1",
+          items: [agentItem("huge", "Previously oversized"), userItem("user-1", "One"), ...answers],
         },
-        { oversizedItemIds: ["huge"] },
-      );
-      try {
-        expect(timelineItems(await readHistory(reopened.session))).toEqual(loaded);
-      } finally {
-        await reopened.session.close();
-      }
-    } finally {
-      await session.close();
-    }
+        { id: "turn-2", items: [userItem("user-2", "Two")] },
+      ],
+    };
+    const { appServer, open } = prepareCodexThread(thread, { oversizedItemIds: ["huge"] });
+    await expect(open()).rejects.toThrow(
+      "The rest of this Codex thread's history is too large to load.",
+    );
+    expect(
+      historyRequests(appServer)
+        .filter((request) => request.method === "thread/items/list")
+        .map((request) => (request.params as { limit: number }).limit),
+    ).toEqual([40, 40, 40, 40, 20, 10, 5, 2, 2, 1]);
     appServer.assertNoErrors();
+
+    const reopened = await openCodexThread(thread);
+    try {
+      expect(timelineItems(await readHistory(reopened.session))).toEqual([
+        { type: "assistant_message", text: "Previously oversized", messageId: "huge" },
+        { type: "user_message", text: "One", messageId: "user-1" },
+        ...answers.map((answer) => ({
+          type: "assistant_message",
+          text: answer.text,
+          messageId: answer.id,
+        })),
+        { type: "user_message", text: "Two", messageId: "user-2" },
+      ]);
+    } finally {
+      await reopened.session.close();
+    }
+    reopened.appServer.assertNoErrors();
   });
 
   test("loads a legacy thread that fits in one read", async () => {
@@ -321,37 +296,15 @@ describe("Codex thread history", () => {
     appServer.assertNoErrors();
   });
 
-  test("a legacy thread too big for one read shows the migration command", async () => {
-    const { appServer, session } = await openCodexThread(
-      {
-        historyMode: "legacy",
-        turns: [{ id: "turn-1", items: [userItem("user-1", "Hello"), agentItem("huge", "x")] }],
-      },
-      { oversizedItemIds: ["huge"] },
-    );
-    const migrationRow = {
-      type: "notification",
-      level: "warning",
-      message: expect.stringContaining("codex migrate-rollouts --apply --thread saved-thread"),
+  test("the refusal of an oversized legacy thread includes the migration command", async () => {
+    const thread: FakeCodexHistoryThread = {
+      historyMode: "legacy",
+      turns: [{ id: "turn-1", items: [userItem("user-1", "Hello"), agentItem("huge", "x")] }],
     };
-    try {
-      expect(timelineItems(await readHistory(session))).toEqual([migrationRow]);
-      // A fresh resume returns the same migration guidance.
-      const reopened = await openCodexThread(
-        {
-          historyMode: "legacy",
-          turns: [{ id: "turn-1", items: [userItem("user-1", "Hello"), agentItem("huge", "x")] }],
-        },
-        { oversizedItemIds: ["huge"] },
-      );
-      try {
-        expect(timelineItems(await readHistory(reopened.session))).toEqual([migrationRow]);
-      } finally {
-        await reopened.session.close();
-      }
-    } finally {
-      await session.close();
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const { appServer, open } = prepareCodexThread(thread, { oversizedItemIds: ["huge"] });
+      await expect(open()).rejects.toThrow("codex migrate-rollouts --apply --thread saved-thread");
+      appServer.assertNoErrors();
     }
-    appServer.assertNoErrors();
   });
 });

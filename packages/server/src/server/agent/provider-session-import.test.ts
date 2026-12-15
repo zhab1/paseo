@@ -74,7 +74,12 @@ describe("importSessionFromPersistence", () => {
       resumeSession: async () =>
         ({
           async *streamHistory() {
-            yield { type: "timeline", provider: "omp", item: { type: "user_message", text: "Hi" } };
+            yield {
+              type: "timeline",
+              provider: "omp",
+              turnId: "native-turn",
+              item: { type: "user_message", text: "Hi" },
+            };
             yield {
               type: "timeline",
               provider: "omp",
@@ -100,5 +105,6 @@ describe("importSessionFromPersistence", () => {
       [{ label: "Elapsed", value: "1.2s" }],
     ]);
     expect(imported.sessionMetrics).toEqual([{ label: "Cost", value: "$0.011" }]);
+    expect(imported.timeline[0]?.providerTurnId).toBe("native-turn");
   });
 });

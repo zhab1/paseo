@@ -144,7 +144,14 @@ async function createUntrustedWorktreeFixture(slug: string, markerName: string) 
     dispatch,
     events,
     marker: path.join(repoDir, markerName),
-    createdWorktree: { worktree, workspace },
+    createdWorktree: {
+      worktree,
+      workspace,
+      repoRoot: repoDir,
+      created: true,
+      intent: { kind: "branch-off" as const, baseBranch: "main", branchName: slug },
+    },
+    activeWorkspaces,
     archived,
     assertWorkspaceAutomationAllowed,
   };
@@ -184,9 +191,40 @@ test("failed create cleanup skips teardown commands for an unapproved cross-repo
     createdWorktree.workspace.workspaceId,
   );
   expect(archived.has(createdWorktree.workspace.workspaceId)).toBe(true);
-  expect(existsSync(createdWorktree.worktree.worktreePath)).toBe(false);
+  expect(existsSync(createdWorktree.worktree.worktreePath)).toBe(true);
   expect(existsSync(marker)).toBe(false);
 });
+
+test.each(["new", "shared", "reused", "rebound"])(
+  "failed create preserves the published checkout (%s)",
+  async (kind) => {
+    const { dispatch, createdWorktree, activeWorkspaces } = await createUntrustedWorktreeFixture(
+      `rollback-${kind}`,
+      "teardown.log",
+    );
+    let checkout = createdWorktree.worktree.worktreePath;
+    if (kind === "rebound") {
+      const { createdWorktree: target } = await createUntrustedWorktreeFixture(
+        "rebound-target",
+        "teardown.log",
+      );
+      checkout = target.worktree.worktreePath;
+      Object.assign(createdWorktree.workspace, {
+        cwd: checkout,
+        worktreeRoot: checkout,
+        mainRepoRoot: target.repoRoot,
+      });
+    }
+    if (kind === "shared") {
+      activeWorkspaces.push({ ...createdWorktree.workspace, workspaceId: "ws-other" });
+    }
+    await dispatch.cleanupCreatedWorktreeAfterFailedAgentCreate({
+      createdWorktree: { ...createdWorktree, created: kind !== "reused" },
+      createdAgentId: null,
+    });
+    expect(existsSync(checkout)).toBe(true);
+  },
+);
 
 test("first-turn auto-archive skips teardown commands for an unapproved cross-repository checkout", async () => {
   const { dispatch, events, marker, createdWorktree, archived, assertWorkspaceAutomationAllowed } =

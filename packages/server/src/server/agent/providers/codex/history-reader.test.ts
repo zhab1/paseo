@@ -1,7 +1,10 @@
 import { describe, expect, test } from "vitest";
 import { execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { CodexAppServerRpcError } from "./app-server-transport.js";
+import {
+  CodexAppServerResponseTooLargeError,
+  CodexAppServerRpcError,
+} from "./app-server-transport.js";
 import { openCodexHistory } from "./history-reader.js";
 
 describe("native paged history", () => {
@@ -43,7 +46,7 @@ describe("native paged history", () => {
               id: "turn",
               ...(params.itemsView === "full"
                 ? {
-                    items: Array.from({ length: 450 }, (_, id) => ({ id })),
+                    items: Array.from({ length: 450 }, (_, id) => ({ id: `item-${id}` })),
                   }
                 : {}),
             },
@@ -52,19 +55,108 @@ describe("native paged history", () => {
         };
       },
     };
-    const ids: number[] = [];
+    const ids: string[] = [];
     let cursor;
     do {
       const history = await openCodexHistory(client, "legacy", undefined, cursor);
       let count = 0;
       for await (const entry of history.items) {
-        ids.push((entry.item as { id: number }).id);
+        ids.push((entry.item as { id: string }).id);
         count++;
       }
       expect(count).toBeLessThanOrEqual(200);
       cursor = history.nextCursor ?? undefined;
     } while (cursor);
-    expect(ids).toEqual(Array.from({ length: 450 }, (_, i) => 449 - i));
+    expect(ids).toEqual(Array.from({ length: 450 }, (_, i) => `item-${449 - i}`));
+  });
+
+  test("seeks a saved legacy item boundary after newer turns arrive", async () => {
+    const original = Array.from({ length: 201 }, (_, id) => ({ id: `item-${id}` }));
+    const old = { id: "old", items: original };
+    const older = { id: "older", items: [{ id: "older-item" }] };
+    const turns = [old, older];
+    const fullReads: string[] = [];
+    const client = {
+      async request(method: string, params: Record<string, unknown>) {
+        if (method === "thread/read") return { thread: { historyMode: "legacy" } };
+        expect(method).toBe("thread/turns/list");
+        const source = params.sortDirection === "desc" ? turns : turns.toReversed();
+        const from = Number(params.cursor ?? 0);
+        const to = from + Number(params.limit);
+        const data = source.slice(from, to).map((turn) => {
+          if (params.itemsView === "full") {
+            fullReads.push(turn.id);
+            return turn;
+          }
+          return { id: turn.id };
+        });
+        return { data, nextCursor: to < source.length ? String(to) : null };
+      },
+    };
+    const first = await openCodexHistory(client, "legacy");
+    expect((await Array.fromAsync(first.items)).map(({ item }) => item)).toEqual(
+      original.slice(1).toReversed(),
+    );
+    const cursor = first.nextCursor!;
+    turns.unshift({ id: "new", items: [{ id: "new-item" }] });
+    turns.splice(1, 1);
+    const missing = await openCodexHistory(client, "legacy", undefined, cursor);
+    await expect(Array.fromAsync(missing.items)).rejects.toThrow("boundary turn is unavailable");
+    expect(missing.nextCursor).toBeNull();
+    turns.splice(1, 0, old);
+
+    for (const invalid of [
+      original.filter(({ id }) => id !== "item-1"),
+      [...original, original[1]],
+    ]) {
+      old.items = invalid;
+      const read = await openCodexHistory(client, "legacy", undefined, cursor);
+      await expect(Array.fromAsync(read.items)).rejects.toThrow(
+        "boundary item is missing or ambiguous",
+      );
+      expect(read.nextCursor).toBeNull();
+    }
+    old.items = original;
+    fullReads.length = 0;
+    const retry = await openCodexHistory(client, "legacy", undefined, cursor);
+    expect((await Array.fromAsync(retry.items)).map(({ item }) => item)).toEqual([
+      original[0],
+      older.items[0],
+    ]);
+    expect(fullReads).toEqual(["old", "older"]);
+    expect(retry.nextCursor).toBeNull();
+  });
+
+  test("uses the turn boundary metadata when the already owned turn has become oversized", async () => {
+    let oversized = false;
+    const client = {
+      async request(method: string, params: Record<string, unknown>) {
+        if (method === "thread/read") return { thread: { historyMode: "legacy" } };
+        if (params.sortDirection === "asc")
+          return { data: [{ id: "older" }, { id: "owned" }], nextCursor: null };
+        if (params.cursor === "older")
+          return { data: [{ id: "older", items: [{ id: "unread" }] }], nextCursor: null };
+        if (params.itemsView === "notLoaded")
+          return { data: [{ id: "owned" }], nextCursor: "older" };
+        if (oversized) throw new CodexAppServerResponseTooLargeError(method, 16 * 1024 * 1024);
+        return {
+          data: [
+            { id: "owned", items: Array.from({ length: 200 }, (_, id) => ({ id: `owned-${id}` })) },
+          ],
+          nextCursor: "older",
+        };
+      },
+    };
+    const first = await openCodexHistory(client, "legacy");
+    expect(await Array.fromAsync(first.items)).toHaveLength(200);
+    const cursor = first.nextCursor!;
+    expect(cursor.legacyBoundary?.withinTurn).toBe(false);
+    oversized = true;
+    const retry = await openCodexHistory(client, "legacy", undefined, cursor);
+    expect((await Array.fromAsync(retry.items)).map(({ item }) => item)).toEqual([
+      { id: "unread" },
+    ]);
+    expect(retry.nextCursor).toBeNull();
   });
 
   test("keeps turns created after the initial metadata page instead of dropping their history", async () => {
@@ -255,7 +347,7 @@ describe("native paged history", () => {
     expect(items[0]).toMatchObject({ item: { id: "item-10300" }, startedAtMs: 1791380000000 });
     expect(items.at(-1)?.item).toEqual({ id: "item-10101" });
     expect(pages).toBe(5);
-    expect(history.nextCursor).toEqual({ nativeCursor: "200", turnIndex: 0 });
+    expect(history.nextCursor).toEqual({ nativeMode: "items", nativeCursor: "200", turnIndex: 0 });
     const older = await openCodexHistory(client, "root", undefined, history.nextCursor!);
     const oldItems = [];
     for await (const entry of older.items) oldItems.push(entry.item);

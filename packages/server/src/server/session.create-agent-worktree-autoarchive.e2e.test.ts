@@ -1,5 +1,13 @@
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  writeFileSync,
+} from "node:fs";
+import { rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, expect, test } from "vitest";
@@ -26,7 +34,7 @@ beforeEach(async () => {
 afterEach(async () => {
   await ctx.cleanup();
   for (const tempRoot of tempRoots.splice(0)) {
-    rmSync(tempRoot, { recursive: true, force: true });
+    await rm(tempRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
 });
 
@@ -226,7 +234,7 @@ test("create_agent_request auto-archives a nested workspace from an existing Pas
   await ctx.client.archivePaseoWorktree({ worktreePath: source.worktreePath });
 }, 30000);
 
-test("failed nested worktree creation cleans up the created workspace and backing directory", async () => {
+test("failed nested startup archives the workspace and preserves its published backing", async () => {
   const repoDir = createGitRepoWithNestedDirectory();
   const source = await createAgentInBranchOffWorktree({
     branchName: "nested-failure-source",
@@ -252,9 +260,9 @@ test("failed nested worktree creation cleans up the created workspace and backin
       async () => {
         const listed = await ctx.client.getPaseoWorktreeList({ cwd: source.repoDir });
         return (
-          listed.worktrees.length === 1 &&
-          createRealpathAwarePathMatcher(source.worktreePath)(
-            listed.worktrees[0]?.worktreePath ?? "",
+          listed.worktrees.length === 2 &&
+          listed.worktrees.some((worktree) =>
+            createRealpathAwarePathMatcher(source.worktreePath)(worktree.worktreePath),
           )
         );
       },
@@ -278,6 +286,67 @@ test("failed nested worktree creation cleans up the created workspace and backin
 
   await ctx.client.archivePaseoWorktree({ worktreePath: source.worktreePath });
 }, 30000);
+
+test.each(["README.md", "local-notes"])(
+  "failed startup preserves %s after the worktree is published",
+  async (file) => {
+    await ctx.cleanup();
+    const { promise: starting, resolve: reportStart } = Promise.withResolvers<string>();
+    const { promise: finishStartup, resolve: failStartup } = Promise.withResolvers<void>();
+    ctx = await createDaemonTestContext({
+      agentClients: createTestAgentClients({
+        beforeCreateSession: async (config) => {
+          reportStart(config.cwd);
+          await finishStartup;
+          throw new Error("provider startup failed");
+        },
+      }),
+    });
+    const repoDir = createGitRepo();
+    writeFileSync(path.join(repoDir, ".gitignore"), "local-notes\n");
+    writeFileSync(
+      path.join(repoDir, "paseo.json"),
+      JSON.stringify({
+        worktree: {
+          teardown: [`node -e "require('node:fs').writeFileSync('README.md', 'hello\\n')"`],
+        },
+      }),
+    );
+    execFileSync("git", ["add", ".gitignore", "paseo.json"], { cwd: repoDir, stdio: "pipe" });
+    execFileSync("git", ["-c", "commit.gpgsign=false", "commit", "-m", "configure teardown"], {
+      cwd: repoDir,
+      stdio: "pipe",
+    });
+    const observer = new DaemonClient({ url: `ws://127.0.0.1:${ctx.daemon.port}/ws` });
+    await observer.connect();
+    try {
+      const creation = ctx.client.createAgent({
+        config: { ...getFullAccessConfig("codex"), cwd: repoDir },
+        worktree: { mode: "branch-off", newBranch: "failed-startup-edit", base: "main" },
+        initialPrompt: "Wait for startup",
+      });
+      const checkout = await starting;
+      const workspaces = await observer.fetchWorkspaces();
+      expect(workspaces.entries.map((entry) => entry.workspaceDirectory)).toContain(checkout);
+      const editedPath = path.join(checkout, file);
+      writeFileSync(editedPath, "Edited from the published workspace\n");
+      if (file === "local-notes") {
+        expect(
+          execFileSync("git", ["status", "--porcelain"], { cwd: checkout, encoding: "utf8" }),
+        ).toBe("");
+      }
+
+      failStartup();
+      await expect(creation).rejects.toThrow("provider startup failed");
+      expect(readFileSync(editedPath, "utf8")).toBe("Edited from the published workspace\n");
+      await expectWorktreePresentInList(repoDir, checkout);
+    } finally {
+      failStartup();
+      await observer.close();
+    }
+  },
+  30000,
+);
 
 test("create_agent_request with autoArchive archives only the agent when no worktree was created", async () => {
   const repoDir = createGitRepo();
@@ -524,7 +593,7 @@ test("background workspaces keep durable agents addressable through restart and 
     (await ctx.client.fetchAgentTimeline(hidden.id, { limit: 20 })).entries.length,
   ).toBeGreaterThan(0);
   const homeRoot = path.dirname(ctx.daemon.paseoHome);
-  tempRoots.push(ctx.daemon.staticDir);
+  tempRoots.push(ctx.daemon.workDir);
   await ctx.client.close();
   await ctx.daemon.daemon.stop();
   await ctx.daemon.daemon.agentManager.flush();
@@ -654,7 +723,7 @@ test("a background agent in a visible workspace is hidden from default discovery
   });
 
   const homeRoot = path.dirname(ctx.daemon.paseoHome);
-  tempRoots.push(ctx.daemon.staticDir);
+  tempRoots.push(ctx.daemon.workDir);
   await ctx.client.close();
   await ctx.daemon.daemon.stop();
   await ctx.daemon.daemon.agentManager.flush();

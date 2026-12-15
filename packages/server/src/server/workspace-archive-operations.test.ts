@@ -128,6 +128,25 @@ describe("WorkspaceArchiveOperations", () => {
     expect(runs).toBe(1);
   });
 
+  test.each([false, true])(
+    "an in-flight archive with force=%s only accepts matching requests",
+    async (force) => {
+      const operations = new WorkspaceArchiveOperations();
+      const archive = parkedArchive(["agent-a"]);
+      const first = operations.archive("ws", archive.run, force);
+      await archive.started;
+
+      try {
+        await expect(operations.archive("ws", archive.run, !force)).rejects.toThrow(
+          "An archive with different force settings is already running.",
+        );
+      } finally {
+        archive.release();
+        await first;
+      }
+    },
+  );
+
   test("an archive requested during an undo runs after the undo, and wins", async () => {
     const operations = new WorkspaceArchiveOperations();
     await operations.archive("ws", async () => archived(["agent-a"]));
@@ -359,29 +378,37 @@ describe("WorkspaceArchiveOperations", () => {
     expect(order).toEqual(["archived", "restored"]);
   });
 
-  test("undo after restore has already started joins the running restore", async () => {
-    const operations = new WorkspaceArchiveOperations();
-    await operations.archive("ws", async () => archived(["agent-a"]));
+  test.each([false, true])(
+    "undo after restore has started restores the original cohort (legacy=%s)",
+    async (allowLegacyFallback) => {
+      const operations = new WorkspaceArchiveOperations();
+      await operations.archive("ws", async () => archived(["agent-a"]));
 
-    const restoreGate = deferred();
-    let restoreCalls = 0;
-    let undoCalls = 0;
-    const restoreDone = operations.restore("ws", async () => {
-      restoreCalls += 1;
-      await restoreGate.promise;
-    });
-    // Flush microtask so restore has moved past any settled archive check.
-    await Promise.resolve();
+      const restoreGate = deferred();
+      let restoreCalls = 0;
+      const undoInputs: Array<{ archivedAt?: string; allowLegacyFallback?: boolean }> = [];
+      const restoreDone = operations.restore("ws", async (captureArchive) => {
+        restoreCalls += 1;
+        captureArchive("original-stamp", allowLegacyFallback);
+        await restoreGate.promise;
+      });
+      // Flush microtask so restore has moved past any settled archive check.
+      await Promise.resolve();
 
-    const undoDone = operations.undo("ws", async () => {
-      undoCalls += 1;
-    });
-    restoreGate.resolve();
-    await Promise.all([restoreDone, undoDone]);
+      const undoDone = operations.undo("ws", async (input) => {
+        undoInputs.push(input);
+      });
+      const duplicateUndo = operations.undo("ws", async () => {
+        throw new Error("duplicate undo ran");
+      });
+      expect(undoInputs).toEqual([]);
+      restoreGate.resolve();
+      await Promise.all([restoreDone, undoDone, duplicateUndo]);
 
-    expect(restoreCalls).toBe(1);
-    expect(undoCalls).toBe(0);
-  });
+      expect(restoreCalls).toBe(1);
+      expect(undoInputs).toEqual([{ archivedAt: "original-stamp", allowLegacyFallback }]);
+    },
+  );
 
   test("withCheckout serializes operations on the same checkout path while allowing independent checkouts in parallel", async () => {
     const operations = new WorkspaceArchiveOperations();

@@ -1,8 +1,8 @@
 import { pagedHistoryRequest } from "./codex/test-utils/paged-history.js";
-import { InMemoryAgentTimelineStore, PAGED_HISTORY_ORIGIN } from "../agent-timeline-store.js";
 import { beforeEach, describe, expect, test, vi } from "vitest";
 import { readCodexDescendantIds } from "./codex/thread-graph.js";
 import type { ChildProcessWithoutNullStreams } from "node:child_process";
+import { buildVoiceModeToolPolicy } from "../../voice-config.js";
 import { EventEmitter } from "node:events";
 import { type Dirent, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { mkdtemp, realpath } from "node:fs/promises";
@@ -38,8 +38,17 @@ import {
   mapCodexPlanUpdateToTodo,
   mapCodexPlanToToolCall,
   normalizeCodexOutputSchema,
+  threadItemToTimeline,
   toAgentUsage,
 } from "./codex-app-server-agent.js";
+import { projectTimelineRows } from "../timeline-projection.js";
+import {
+  AgentTimeline,
+  createStoredAgentTimeline,
+  timelineSchema,
+  type TimelineEntry,
+} from "../timeline/index.js";
+import { openDaemonDatabase } from "../../database/index.js";
 
 describe("mapCodexPlanUpdateToTodo", () => {
   test("preserves checklist progress without creating a plan card", () => {
@@ -94,10 +103,15 @@ describe("Codex executable discovery", () => {
   });
 });
 
-import { CodexAppServerClient, CodexAppServerRpcError } from "./codex/app-server-transport.js";
+import {
+  CodexAppServerClient,
+  CodexAppServerResponseTooLargeError,
+  CodexAppServerRpcError,
+} from "./codex/app-server-transport.js";
 import {
   createCodexAppServerChildProcess,
   createFakeCodexAppServer,
+  createFakeCodexAppServerProcess,
   fakeCodexThreadHistory,
   type FakeCodexAppServer,
   waitForNextEvent,
@@ -110,11 +124,11 @@ import { createTestLogger } from "../../../test-utils/test-logger.js";
 import { asInternals as castInternals, createStub } from "../../test-utils/class-mocks.js";
 import { AgentManager } from "../agent-manager.js";
 import { ensureAgentLoaded } from "../agent-loading.js";
-import { toStoredAgentRecord } from "../agent-projections.js";
 import { AgentStorage } from "../agent-storage.js";
 import { setAgentModeCommand } from "../lifecycle-command.js";
 import { buildProviderRegistry } from "../provider-registry.js";
 import { isolatePaseoHome } from "../../../test-utils/isolated-paseo-home.js";
+import { mergeToolCallItems } from "../timeline-projection.js";
 
 isolatePaseoHome();
 
@@ -149,6 +163,7 @@ type CodexTestSession = AgentSession & {
   connectionState: "disconnected" | "history-ready" | "connected";
   currentThreadId: string | null;
   currentTurnId: string | null;
+  savedThreadId: string | null;
   activeForegroundTurnId: string | null;
   client: CodexClientLike | null;
 };
@@ -190,6 +205,7 @@ function createSession(
   ) as CodexTestSession;
   session.connectionState = "connected";
   session.currentThreadId = "test-thread";
+  session.savedThreadId = "test-thread";
   castInternals<{ instructionSnapshot: { recordNewThread(id: string): void } }>(
     session,
   ).instructionSnapshot.recordNewThread("test-thread");
@@ -215,13 +231,6 @@ function createProviderWithFakeAppServer(
   internals.goalsEnabledPromise = Promise.resolve(false);
   internals.autoReviewEnabledPromise = Promise.resolve(false);
   return provider;
-}
-
-function createFakeCodexAppServerProcess(spawn: () => ChildProcessWithoutNullStreams) {
-  return {
-    resolvePrefix: async () => ({ command: "codex", args: [] }),
-    spawn: () => spawn(),
-  };
 }
 
 async function startPublicSteeringSession(
@@ -305,9 +314,212 @@ describe("Codex file-change approvals", () => {
   });
 });
 
+describe("Codex denied command and file-change approvals", () => {
+  type ToolCallRow = Extract<AgentTimelineItem, { type: "tool_call" }>;
+
+  // Folds tool-call updates the way the daemon's timeline does, one row per call id.
+  function toolCallRows(events: AgentStreamEvent[]): ToolCallRow[] {
+    const rows = new Map<string, ToolCallRow>();
+    for (const event of events) {
+      if (event.type !== "timeline" || event.item.type !== "tool_call") continue;
+      const existing = rows.get(event.item.callId);
+      rows.set(event.item.callId, existing ? mergeToolCallItems(existing, event.item) : event.item);
+    }
+    return [...rows.values()];
+  }
+
+  test.each([
+    {
+      kind: "command",
+      itemId: "exec-denied",
+      name: "shell",
+      detail: { type: "shell", command: "rm -rf build" },
+      starts: (appServer: FakeCodexAppServer) =>
+        appServer.startsTerminalCommand({
+          threadId: "thread-1",
+          turnId: "native-A",
+          itemId: "exec-denied",
+          command: "rm -rf build",
+        }),
+      requestsApproval: (appServer: FakeCodexAppServer) =>
+        appServer.requestCommandApproval({
+          itemId: "exec-denied",
+          threadId: "thread-1",
+          turnId: "native-A",
+          command: "rm -rf build",
+          cwd: "/workspace/project",
+          reason: "Remove the build directory",
+        }),
+      declines: (appServer: FakeCodexAppServer) =>
+        appServer.declinesCommand({
+          threadId: "thread-1",
+          turnId: "native-A",
+          itemId: "exec-denied",
+          command: "rm -rf build",
+        }),
+    },
+    {
+      kind: "file change",
+      itemId: "patch-denied",
+      name: "apply_patch",
+      detail: {
+        type: "edit",
+        filePath: "alpha.txt",
+        unifiedDiff: "@@ -1 +1 @@\n-blue\n+green\n",
+      },
+      starts: (appServer: FakeCodexAppServer) =>
+        appServer.startsFileChange({
+          threadId: "thread-1",
+          turnId: "native-A",
+          callId: "patch-denied",
+          path: "/workspace/project/alpha.txt",
+          diff: "@@ -1 +1 @@\n-blue\n+green\n",
+        }),
+      requestsApproval: (appServer: FakeCodexAppServer) =>
+        appServer.requestFileChangeApproval({
+          itemId: "patch-denied",
+          threadId: "thread-1",
+          turnId: "native-A",
+          reason: "Apply the patch",
+        }),
+      declines: (appServer: FakeCodexAppServer) =>
+        appServer.declinesFileChange({
+          threadId: "thread-1",
+          turnId: "native-A",
+          callId: "patch-denied",
+          path: "/workspace/project/alpha.txt",
+          diff: "@@ -1 +1 @@\n-blue\n+green\n",
+        }),
+    },
+  ])(
+    "denying a $kind leaves one failed row",
+    async ({ itemId, name, detail, starts, requestsApproval, declines }) => {
+      const appServer = createFakeCodexAppServer();
+      const { session } = await startPublicSteeringSession(appServer);
+      const events: AgentStreamEvent[] = [];
+      session.subscribe((event) => events.push(event));
+      try {
+        starts(appServer);
+        const permission = waitForNextPermission(session);
+        requestsApproval(appServer);
+        const { request } = await permission;
+
+        await session.respondToPermission(request.id, {
+          behavior: "deny",
+          message: "Denied by user",
+        });
+        await expect(appServer.waitForApprovalDecision(itemId)).resolves.toEqual({
+          decision: "decline",
+        });
+        const turnCompleted = waitForNextEvent(session, "turn_completed");
+        declines(appServer);
+        appServer.completeTurn({ threadId: "thread-1" });
+        await turnCompleted;
+
+        expect(toolCallRows(events)).toEqual([
+          expect.objectContaining({
+            callId: itemId,
+            name,
+            status: "failed",
+            error: { message: "Denied by user" },
+            detail: expect.objectContaining(detail),
+            metadata: expect.objectContaining({ permissionRequestId: request.id, denied: true }),
+          }),
+        ]);
+        appServer.assertNoErrors();
+      } finally {
+        await session.close();
+      }
+    },
+  );
+
+  test("an unsettled denial reason does not carry into the next turn", async () => {
+    const appServer = createFakeCodexAppServer();
+    const { session } = await startPublicSteeringSession(appServer);
+    const command = { threadId: "thread-1", itemId: "exec-1", command: "echo first" };
+    try {
+      const permission = waitForNextPermission(session);
+      appServer.requestCommandApproval({
+        ...command,
+        turnId: "native-A",
+        cwd: "/workspace/project",
+        reason: "Run the first command",
+      });
+      const { request } = await permission;
+      await session.respondToPermission(request.id, {
+        behavior: "deny",
+        message: "Denied in the first turn",
+      });
+      await expect(appServer.waitForApprovalDecision(command.itemId)).resolves.toEqual({
+        decision: "decline",
+      });
+
+      const completed = waitForNextEvent(session, "turn_completed");
+      appServer.completeTurn({ threadId: "thread-1" });
+      await completed;
+
+      await session.startTurn("second");
+      const started = waitForNextEvent(session, "turn_started");
+      appServer.startsTurn({ threadId: "thread-1", turnId: "native-B" });
+      await started;
+
+      const settled = waitForTimelineToolCall(session, command.itemId);
+      appServer.declinesCommand({ ...command, turnId: "native-B", command: "echo second" });
+      await expect(settled).resolves.toMatchObject({
+        item: {
+          callId: command.itemId,
+          status: "failed",
+          error: { message: "Tool call failed" },
+        },
+      });
+      appServer.assertNoErrors();
+    } finally {
+      await session.close();
+    }
+  });
+
+  test("denying a request without a Codex item keeps its row on the permission id", async () => {
+    const appServer = createFakeCodexAppServer();
+    const { session } = await startPublicSteeringSession(appServer);
+    const events: AgentStreamEvent[] = [];
+    session.subscribe((event) => events.push(event));
+    try {
+      const permission = waitForNextPermission(session);
+      appServer.requestMcpElicitation({
+        threadId: "thread-1",
+        turnId: "native-A",
+        serverName: "browser",
+        message: "Allow the browser to open this page?",
+        requestedSchema: { type: "object", properties: {} },
+      });
+      const { request } = await permission;
+
+      await session.respondToPermission(request.id, {
+        behavior: "deny",
+        message: "Denied by user",
+      });
+      await expect(appServer.waitForMcpElicitationDecision()).resolves.toMatchObject({
+        action: "decline",
+      });
+
+      expect(toolCallRows(events)).toEqual([
+        expect.objectContaining({
+          callId: request.id,
+          status: "failed",
+          error: { message: "Denied by user" },
+        }),
+      ]);
+      appServer.assertNoErrors();
+    } finally {
+      await session.close();
+    }
+  });
+});
+
 describe("Codex active-turn steering admission", () => {
   test("steers an accepted turn whose native id arrives after startTurn returns", async () => {
     const appServer = createFakeCodexAppServer({
+      "turn/start": () => ({}),
       "turn/steer": () => ({ turn: { id: "native-A" } }),
     });
     const session = new CodexAppServerAgentSession(
@@ -506,6 +718,182 @@ describe("Codex active-turn steering admission", () => {
     expect(appServer.requests().filter((request) => request.method === "turn/steer")).toEqual([]);
     await session.close();
     appServer.assertNoErrors();
+  });
+
+  test("returns unavailable when a steered prompt mentions an enabled Codex skill inline", async () => {
+    const appServer = createFakeCodexAppServer({
+      "skills/list": () => ({
+        data: [
+          {
+            cwd: "/workspace/project",
+            skills: [
+              {
+                name: "marker-skill",
+                description: "Marker skill.",
+                path: "/workspace/skills/marker-skill/SKILL.md",
+              },
+            ],
+            errors: [],
+          },
+        ],
+      }),
+      "turn/steer": () => ({ turn: { id: "native-A" } }),
+    });
+    const { session, paseoTurnId } = await startPublicSteeringSession(appServer);
+    try {
+      await expect(
+        session.steerActiveTurn!("Answer briefly. /marker-skill", {
+          expectedTurnId: paseoTurnId,
+        }),
+      ).resolves.toEqual({ status: "unavailable" });
+      expect(appServer.requests().filter((request) => request.method === "turn/steer")).toEqual([]);
+      appServer.assertNoErrors();
+    } finally {
+      await session.close();
+    }
+  });
+
+  test("returns unavailable when a steered prompt with attachments mentions an enabled Codex skill", async () => {
+    const appServer = createFakeCodexAppServer({
+      "skills/list": () => ({
+        data: [
+          {
+            cwd: "/workspace/project",
+            skills: [
+              {
+                name: "marker-skill",
+                description: "Marker skill.",
+                path: "/workspace/skills/marker-skill/SKILL.md",
+              },
+            ],
+            errors: [],
+          },
+        ],
+      }),
+      "turn/steer": () => ({ turn: { id: "native-A" } }),
+    });
+    const { session, paseoTurnId } = await startPublicSteeringSession(appServer);
+    try {
+      await expect(
+        session.steerActiveTurn!(
+          [
+            {
+              type: "text",
+              mimeType: "text/plain",
+              contextKind: "chat_history",
+              text: "Earlier turn context",
+            },
+            { type: "text", text: "Check this with /marker-skill." },
+          ],
+          { expectedTurnId: paseoTurnId },
+        ),
+      ).resolves.toEqual({ status: "unavailable" });
+      expect(appServer.requests().filter((request) => request.method === "turn/steer")).toEqual([]);
+      appServer.assertNoErrors();
+    } finally {
+      await session.close();
+    }
+  });
+
+  test("steers normally without listing skills when the prompt only contains a file path", async () => {
+    const appServer = createFakeCodexAppServer({
+      "skills/list": () => ({
+        data: [
+          {
+            cwd: "/workspace/project",
+            skills: [
+              {
+                name: "docs",
+                description: "Docs skill.",
+                path: "/workspace/skills/docs/SKILL.md",
+              },
+            ],
+            errors: [],
+          },
+        ],
+      }),
+      "turn/steer": () => ({ turn: { id: "native-A" } }),
+    });
+    const { session, paseoTurnId } = await startPublicSteeringSession(appServer);
+    const skillListsBeforeSteer = appServer
+      .requests()
+      .filter((request) => request.method === "skills/list").length;
+    try {
+      await expect(
+        session.steerActiveTurn!("Check /docs/api.md next", {
+          expectedTurnId: paseoTurnId,
+        }),
+      ).resolves.toEqual({ status: "accepted" });
+      expect(
+        appServer.requests().filter((request) => request.method === "skills/list").length,
+      ).toBe(skillListsBeforeSteer);
+      expect(appServer.requests().find((request) => request.method === "turn/steer")).toMatchObject(
+        {
+          params: {
+            input: [{ type: "text", text: "Check /docs/api.md next", text_elements: [] }],
+          },
+        },
+      );
+      appServer.assertNoErrors();
+    } finally {
+      await session.close();
+    }
+  });
+
+  test("does not steer B when A completes while skill lookup is pending", async () => {
+    const skillLookup = deferred<{ data: [] }>();
+    const skillLookupEntered = deferred<void>();
+    let holdSkillLookup = false;
+    const appServer = createFakeCodexAppServer({
+      "skills/list": () => {
+        if (!holdSkillLookup) {
+          return { data: [] };
+        }
+        skillLookupEntered.resolve();
+        return skillLookup.promise;
+      },
+      "turn/steer": () => ({ turn: { id: "native-B" } }),
+    });
+    const { session, paseoTurnId } = await startPublicSteeringSession(appServer);
+    holdSkillLookup = true;
+    try {
+      const steer = session.steerActiveTurn!("Check /unknown-token", {
+        expectedTurnId: paseoTurnId,
+        clientMessageId: "steer-skill-race",
+      });
+      await skillLookupEntered.promise;
+      appServer.completeTurn({ threadId: "thread-1" });
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      const startedB = await session.startTurn("second");
+      appServer.startsTurn({ threadId: "thread-1", turnId: "native-B" });
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      skillLookup.resolve({ data: [] });
+
+      await expect(steer).resolves.toEqual({ status: "unavailable" });
+      expect(startedB.turnId).not.toBe(paseoTurnId);
+      expect(appServer.requests().filter((request) => request.method === "turn/steer")).toEqual([]);
+      appServer.assertNoErrors();
+    } finally {
+      await session.close();
+    }
+  });
+
+  test("returns unavailable when steering a built-in /compact command", async () => {
+    const appServer = createFakeCodexAppServer({
+      "turn/steer": () => ({ turn: { id: "native-A" } }),
+    });
+    const { session, paseoTurnId } = await startPublicSteeringSession(appServer);
+    try {
+      await expect(
+        session.steerActiveTurn!("/compact", { expectedTurnId: paseoTurnId }),
+      ).resolves.toEqual({ status: "unavailable" });
+      expect(appServer.requests().filter((request) => request.method === "turn/steer")).toEqual([]);
+      appServer.assertNoErrors();
+    } finally {
+      await session.close();
+    }
   });
 
   test.each([
@@ -708,6 +1096,8 @@ function createReopenableCodexAgent(
   registry?: AgentStorage,
   options?: {
     workspace?: string;
+    timeline?: AgentTimeline;
+    agentStreamCoalesceWindowMs?: number;
     appServerHandlers?: Parameters<typeof createFakeCodexAppServer>[0];
   },
 ) {
@@ -756,6 +1146,8 @@ function createReopenableCodexAgent(
   const manager = new AgentManager({
     clients: { codex: client },
     registry,
+    timeline: options?.timeline,
+    agentStreamCoalesceWindowMs: options?.agentStreamCoalesceWindowMs,
     logger: createTestLogger(),
   });
   const agentId = "00000000-0000-4000-8000-000000000001";
@@ -764,7 +1156,6 @@ function createReopenableCodexAgent(
 
   async function open(): Promise<void> {
     await manager.resumeAgentFromPersistence(handle, config, agentId);
-    await manager.hydrateTimelineFromProvider(agentId);
   }
 
   return {
@@ -782,7 +1173,7 @@ function createReopenableCodexAgent(
     // Cold-loads the agent, closes its runtime, and reopens it while Paseo keeps its timeline.
     async loadCloseAndReopen(): Promise<AgentTimelineItem[]> {
       await open();
-      const projected = manager.getTimeline(agentId);
+      const projected = await manager.getTimeline(agentId);
       await manager.closeAgent(agentId);
       await open();
       return projected;
@@ -797,6 +1188,267 @@ function createReopenableCodexAgent(
 function asInternals(session: CodexTestSession): CodexSessionTestAccess {
   return castInternals<CodexSessionTestAccess>(session);
 }
+
+test.each([false, true])(
+  "reopening an owned Codex timeline extends a saved child reply (delta=%s)",
+  async (sendDelta) => {
+    const fixture = createReopenableCodexAgent({
+      "saved-thread": [
+        {
+          id: "parent",
+          status: "completed",
+          items: [
+            {
+              type: "subAgentActivity",
+              kind: "started",
+              id: "spawn",
+              agentThreadId: "running-child",
+              agentPath: "/root/worker",
+            },
+          ],
+        },
+      ],
+      "running-child": [
+        {
+          id: "child-turn",
+          status: "inProgress",
+          items: [{ type: "agentMessage", id: "child-reply", text: "Child" }],
+        },
+      ],
+    });
+    try {
+      await fixture.loadCloseAndReopen();
+      const childRows = async () =>
+        (
+          await fixture.manager.fetchProviderSubagentTimeline(fixture.agentId, "running-child")
+        ).rows.map(({ item }) => item);
+      expect(await childRows()).toMatchObject([{ messageId: "child-reply", text: "Child" }]);
+      if (sendDelta) {
+        fixture.latestAppServer().child.stdout.write(
+          JSON.stringify({
+            method: "item/agentMessage/delta",
+            params: {
+              threadId: "running-child",
+              turnId: "child-turn",
+              itemId: "child-reply",
+              delta: " finished",
+            },
+          }) + "\n",
+        );
+        await expect
+          .poll(childRows)
+          .toMatchObject([{ messageId: "child-reply", text: "Child finished" }]);
+      }
+      fixture.latestAppServer().child.stdout.write(
+        JSON.stringify({
+          method: "item/completed",
+          params: {
+            threadId: "running-child",
+            turnId: "child-turn",
+            item: {
+              type: "agentMessage",
+              id: "child-reply",
+              text: "Child finished without a new parent turn",
+            },
+          },
+        }) + "\n",
+      );
+      await expect
+        .poll(childRows)
+        .toMatchObject([
+          { messageId: "child-reply", text: "Child finished without a new parent turn" },
+        ]);
+      expect(fixture.threadMethods(fixture.appServers.length - 1)).not.toContain(
+        "thread/items/list",
+      );
+      expect(
+        fixture
+          .latestAppServer()
+          .requests()
+          .some(({ method }) => method === "turn/start"),
+      ).toBe(false);
+    } finally {
+      await fixture.close();
+    }
+  },
+);
+
+const resumedRootReplyCases = [
+  {
+    name: "replayed deltas",
+    savedText: "Hello",
+    deltas: ["Hel", "lo"],
+    completion: "Hello world",
+    storedText: "Hello world",
+    liveText: " world",
+  },
+  {
+    name: "suffix deltas",
+    savedText: "Hello",
+    deltas: [" wo", "r"],
+    completion: "Hello world",
+    storedText: "Hello world",
+    liveText: " world",
+  },
+  {
+    name: "saved divider",
+    savedText: "\n\n---\n\nHello",
+    deltas: [" world"],
+    completion: "Hello world",
+    storedText: "\n\n---\n\nHello world",
+    liveText: " world",
+  },
+  {
+    name: "new reply",
+    savedText: undefined,
+    deltas: ["Hel", "lo"],
+    completion: "Hello world",
+    storedText: "Hello world",
+    liveText: "Hello world",
+  },
+  {
+    name: "divergent new reply",
+    savedText: undefined,
+    deltas: ["Hel", "lo"],
+    completion: "Entire revision",
+    storedText: "HelloEntire revision",
+    liveText: "HelloEntire revision",
+  },
+  {
+    name: "no new text",
+    savedText: "Hello",
+    deltas: ["Hel", "lo"],
+    completion: "Hello",
+    storedText: "Hello",
+    liveText: "",
+  },
+] as const;
+
+test.each(
+  (["memory", "sqlite"] as const).flatMap((backend) =>
+    resumedRootReplyCases.map((fixture) => [backend, fixture.name, fixture] as const),
+  ),
+)(
+  "reconciles exactly one resumed native root reply completion (%s, %s)",
+  async (backend, _name, scenario) => {
+    const logger = createTestLogger();
+    const workspace = await mkdtemp(path.join(tmpdir(), "codex-root-completion-"));
+    const database =
+      backend === "sqlite"
+        ? openDaemonDatabase({
+            path: path.join(workspace, "timeline.db"),
+            modules: [timelineSchema],
+            logger,
+          })
+        : undefined;
+    const messageId = "native-root-reply";
+    const previousTurn = "saved-native-turn";
+    const { savedText } = scenario;
+    const timeline = database ? createStoredAgentTimeline(database) : new AgentTimeline();
+    const fixture = createReopenableCodexAgent(
+      {
+        "saved-thread": [
+          {
+            id: previousTurn,
+            status: "completed",
+            items: [codexUserItem("earlier-user", "Earlier context")],
+          },
+        ],
+      },
+      undefined,
+      {
+        workspace,
+        timeline,
+        agentStreamCoalesceWindowMs: 10_000,
+      },
+    );
+    const { agentId, manager } = fixture;
+    const lookup = vi.spyOn(timeline, "hasSavedRootReply");
+    const live: Array<{ text: string; turnId?: string; seq?: number; privateMarker?: true }> = [];
+    const stop = manager.subscribe(
+      (event) => {
+        if (
+          event.type === "agent_stream" &&
+          event.agentId === agentId &&
+          event.event.type === "timeline" &&
+          event.event.item.type === "assistant_message" &&
+          event.event.item.messageId === messageId
+        ) {
+          live.push({
+            text: event.event.item.text,
+            turnId: event.event.turnId,
+            seq: event.seq,
+            privateMarker: event.event.completeNativeReply,
+          });
+        }
+      },
+      { replayState: false },
+    );
+    try {
+      if (savedText !== undefined) {
+        await timeline.importHistory({ agentId }, [
+          {
+            item: { type: "assistant_message", messageId, text: savedText },
+            turnId: previousTurn,
+            provider: "codex",
+          },
+        ]);
+      }
+      await fixture.loadCloseAndReopen();
+      const before = (await manager.getTimelineRows(agentId)).find(
+        ({ item }) => item.type === "assistant_message" && item.messageId === messageId,
+      );
+      expect(before?.turnId).toBe(savedText === undefined ? undefined : previousTurn);
+      const app = fixture.latestAppServer();
+      const run = manager.runAgent(agentId, "Continue");
+      const start = await app.waitForTurnStart();
+      expect(start.threadId).toBe("saved-thread");
+      app.startsTurn({ threadId: "saved-thread", turnId: "different-live-turn" });
+      for (const delta of scenario.deltas) {
+        app.child.stdout.write(
+          JSON.stringify({
+            method: "item/agentMessage/delta",
+            params: { threadId: "saved-thread", itemId: messageId, delta },
+          }) + "\n",
+        );
+      }
+      app.child.stdout.write(
+        JSON.stringify({
+          method: "item/completed",
+          params: {
+            threadId: "saved-thread",
+            item: { type: "agentMessage", id: messageId, text: scenario.completion },
+          },
+        }) + "\n",
+      );
+      app.completeTurn({ threadId: "saved-thread" });
+      const result = await run;
+      await manager.flush();
+      expect(lookup).toHaveBeenCalledOnce();
+      if (savedText !== undefined) expect(result.finalText).toBe("");
+      const after = (await manager.fetchTimeline(agentId, { limit: 10 })).rows.filter(
+        ({ item }) => item.type === "assistant_message" && item.messageId === messageId,
+      );
+      expect(after).toHaveLength(1);
+      expect(after[0]?.item).toEqual({
+        type: "assistant_message",
+        messageId,
+        text: scenario.storedText,
+      });
+      if (savedText !== undefined) expect(after[0]?.turnId).toBe(previousTurn);
+      expect(live.map(({ text }) => text).join("")).toBe(scenario.liveText);
+      expect(live.every(({ turnId }) => turnId === after[0]?.turnId)).toBe(true);
+      expect(live.every(({ privateMarker }) => privateMarker === undefined)).toBe(true);
+      if (live.length) expect(live.at(-1)?.seq).toBe(after[0]?.seq);
+      else expect(after[0]?.seq).toBe(before?.seq);
+    } finally {
+      stop();
+      await fixture.close();
+      database?.close();
+      rmSync(workspace, { recursive: true, force: true });
+    }
+  },
+);
 
 function markdownImageSource(markdown: string): string {
   const match = markdown.trim().match(/^!\[[^\]]*]\((.*)\)$/);
@@ -856,6 +1508,10 @@ async function runCustomCodexProviderTurn(
 const fs = require("node:fs");
 
 const capturePath = process.env.PASEO_FAKE_CODEX_CAPTURE;
+if (process.argv.includes("--version")) {
+  console.log("codex-cli 0.128.0");
+  process.exit(0);
+}
 let buffer = "";
 
 fs.appendFileSync(capturePath, JSON.stringify({
@@ -960,6 +1616,10 @@ async function withCustomCodexProviderHome<T>(
 const fs = require("node:fs");
 
 const capturePath = process.env.PASEO_FAKE_CODEX_CAPTURE;
+if (process.argv.includes("--version")) {
+  console.log("codex-cli 0.128.0");
+  process.exit(0);
+}
 let buffer = "";
 
 fs.appendFileSync(capturePath, JSON.stringify({ kind: "env", CODEX_HOME: process.env.CODEX_HOME }) + "\\n");
@@ -1079,6 +1739,10 @@ async function listCommandsFromFakeCodex(
   writeFileSync(
     fakeCodexPath,
     `
+if (process.argv.includes("--version")) {
+  console.log("codex-cli 0.120.0");
+  process.exit(0);
+}
 let buffer = "";
 
 function resultFor(method, params) {
@@ -1137,75 +1801,23 @@ process.stdin.on("data", (chunk) => {
 }
 
 describe("Codex app-server provider", () => {
-  test.each(["failed", "completed", "interrupted"])(
-    "retains the first retry diagnostic only within its own turn (%s)",
-    async (status) => {
-      const session = createSession();
-      const events: AgentStreamEvent[] = [];
-      session.subscribe((event) => events.push(event));
-      const notify = (method: string, params: unknown) =>
-        asInternals(session).handleNotification(method, params);
-      await notify("turn/started", { threadId: "test-thread", turn: { id: "test-turn" } });
-      const retry = { threadId: "test-thread", turnId: "test-turn", willRetry: true };
-      await notify("error", {
-        ...retry,
-        threadId: "unrelated-thread",
-        error: { message: "Wrong thread" },
-      });
-      await notify("error", { ...retry, turnId: "old-turn", error: { message: "Wrong turn" } });
-      await notify("error", {
-        ...retry,
-        error: { message: "High demand", additionalDetails: "Please try later" },
-      });
-      await notify("error", { ...retry, error: { message: "Stream closed" } });
-      expect(events.filter((event) => event.type === "turn_started")).toHaveLength(1);
-      await notify("turn/completed", {
-        threadId: "test-thread",
-        turn: {
-          id: "test-turn",
-          status,
-          error: { message: "Stream closed", additionalDetails: "Response incomplete" },
-        },
-      });
-      if (status === "failed") {
-        expect(events.at(-1)).toMatchObject({
-          type: "turn_failed",
-          error: "Stream closed",
-          diagnostic:
-            "Response incomplete\n\nEarlier provider retry: High demand\n\nPlease try later",
-        });
-      } else {
-        expect(events.at(-1)?.type).toBe(
-          status === "completed" ? "turn_completed" : "turn_canceled",
-        );
-      }
-      await notify("turn/started", { threadId: "test-thread", turn: { id: "next-turn" } });
-      await notify("turn/completed", {
-        threadId: "test-thread",
-        turn: { id: "next-turn", status: "failed", error: { message: "Another failure" } },
-      });
-      expect(events.at(-1)).toMatchObject({ type: "turn_failed", error: "Another failure" });
-      expect(events.at(-1)).not.toHaveProperty("diagnostic");
-    },
-  );
-
-  test("does not duplicate the terminal error as an earlier retry", async () => {
-    const session = createSession();
-    const events: AgentStreamEvent[] = [];
-    session.subscribe((event) => events.push(event));
-    await asInternals(session).handleNotification("turn/started", { turn: { id: "test-turn" } });
-    await asInternals(session).handleNotification("error", {
-      threadId: "test-thread",
-      turnId: "test-turn",
-      willRetry: true,
-      error: { message: "High demand" },
+  test.each([
+    ["0.114.0", "auto"],
+    ["0.128.0", "auto-review"],
+  ])("reads the wrapped Codex version %s to select the default mode", async (version, mode) => {
+    const client = new CodexAppServerAgentClient(createTestLogger(), {
+      command: {
+        mode: "replace",
+        argv: [
+          process.execPath,
+          "-e",
+          "if (process.argv[1] === '--version') console.log(process.env.WRAPPED_CODEX_VERSION)",
+          "--",
+        ],
+      },
+      env: { WRAPPED_CODEX_VERSION: "codex-cli " + version },
     });
-    await asInternals(session).handleNotification("turn/completed", {
-      threadId: "test-thread",
-      turn: { id: "test-turn", status: "failed", error: { message: "High demand" } },
-    });
-    expect(events.at(-1)).toMatchObject({ type: "turn_failed", error: "High demand" });
-    expect(events.at(-1)).not.toHaveProperty("diagnostic");
+    await expect(client.resolveDefaultModeId({ config: createConfig({}) })).resolves.toBe(mode);
   });
 
   test("getAvailableModes includes auto-review when the Codex version supports it", async () => {
@@ -2201,7 +2813,7 @@ describe("Codex app-server provider", () => {
         labels: { category: "example" },
         persistence: { sessionId: threadId },
       });
-      expect(restarted.getTimeline(agentId)).toEqual(
+      expect(await restarted.getTimeline(agentId)).toEqual(
         expect.arrayContaining([
           expect.objectContaining({ type: "user_message", text: "First question" }),
           expect.objectContaining({ type: "assistant_message", text: "Latest answer" }),
@@ -2240,12 +2852,103 @@ describe("Codex app-server provider", () => {
     }
   });
 
+  test("skips reading history for a new thread until Codex announces its first turn", async () => {
+    let persisted = false;
+    const appServer = createFakeCodexAppServer({
+      "thread/read": (params) => {
+        const { includeTurns } = params as { includeTurns?: boolean };
+        if (!includeTurns) {
+          return { thread: { id: "thread-1", historyMode: "paginated" } };
+        }
+        return {
+          __jsonRpcError: {
+            code: -32601,
+            message: "list_turns is not supported yet",
+          },
+        };
+      },
+      "thread/items/list": () => {
+        if (!persisted) {
+          return {
+            __jsonRpcError: {
+              code: -32601,
+              message: "thread/items/list is not supported yet",
+            },
+          };
+        }
+        return {
+          data: [
+            {
+              turnId: "turn-1",
+              item: {
+                type: "agentMessage",
+                id: "msg-1",
+                text: "First reply.",
+                timestamp: "2026-05-01T10:00:00.000Z",
+              },
+            },
+          ],
+          nextCursor: null,
+        };
+      },
+      "thread/turns/list": () => ({
+        data: persisted ? [{ id: "turn-1", status: "completed" }] : [],
+        nextCursor: null,
+      }),
+    });
+    const session = await createProviderWithFakeAppServer(appServer).createSession(createConfig());
+    try {
+      // Materialize the in-memory thread before any turn has been saved, matching what
+      // refreshAgentFromPersistence -> reopenAgentSession + reconcileProviderHistory does.
+      await expect(session.getRuntimeInfo()).resolves.toMatchObject({ sessionId: null });
+      expect(session.describePersistence()).toBeNull();
+
+      await expect(Array.fromAsync(session.streamHistoryForReconciliation!())).resolves.toEqual([]);
+      expect(
+        appServer
+          .requests()
+          .filter(
+            (request) => request.method === "thread/read" || request.method === "thread/items/list",
+          ),
+      ).toHaveLength(0);
+
+      await session.startTurn("first prompt");
+      await appServer.waitForTurnStart();
+      const saved = waitForNextEvent(session, "thread_started");
+      persisted = true;
+      appServer.startsTurn({ threadId: "thread-1" });
+      await saved;
+
+      await expect(Array.fromAsync(session.streamHistoryForReconciliation!())).resolves.toEqual([
+        {
+          type: "timeline",
+          provider: "codex",
+          timestamp: "2026-05-01T10:00:00.000Z",
+          item: {
+            type: "assistant_message",
+            text: "First reply.",
+            messageId: "msg-1",
+          },
+        },
+      ]);
+      expect(
+        appServer.requests().filter((request) => request.method === "thread/items/list"),
+      ).toHaveLength(1);
+      appServer.assertNoErrors();
+    } finally {
+      await session.close();
+    }
+  });
+
   test("injects MCP servers as per-server dotted overrides so alias -c mcp_servers.* entries survive", async () => {
     const appServer = createFakeCodexAppServer();
     const session = await createProviderWithFakeAppServer(appServer).createSession(
       createConfig({
         mcpServers: {
-          paseo: { type: "http", url: "http://127.0.0.1:6767/mcp/agents?callerAgentId=agent-1" },
+          paseo: {
+            type: "http",
+            url: "http://127.0.0.1:6767/_internal/mcp/agents?callerAgentId=agent-1",
+          },
           "plugin-tool": { type: "stdio", command: "node", args: ["server.js"] },
         },
       }),
@@ -2257,7 +2960,7 @@ describe("Codex app-server provider", () => {
         ?.config;
       expect(startConfig).toEqual({
         "mcp_servers.paseo": {
-          url: "http://127.0.0.1:6767/mcp/agents?callerAgentId=agent-1",
+          url: "http://127.0.0.1:6767/_internal/mcp/agents?callerAgentId=agent-1",
         },
         "mcp_servers.plugin-tool": {
           command: "node",
@@ -2295,7 +2998,10 @@ describe("Codex app-server provider", () => {
     const session = await createProviderWithFakeAppServer(appServer).createSession(
       createConfig({
         mcpServers: {
-          paseo: { type: "http", url: "http://127.0.0.1:6767/mcp/agents?callerAgentId=agent-1" },
+          paseo: {
+            type: "http",
+            url: "http://127.0.0.1:6767/_internal/mcp/agents?callerAgentId=agent-1",
+          },
           "my.dotted": { type: "http", url: "http://127.0.0.1:8080/mcp" },
         },
       }),
@@ -2308,7 +3014,7 @@ describe("Codex app-server provider", () => {
       expect(startConfig).toEqual({
         mcp_servers: {
           paseo: {
-            url: "http://127.0.0.1:6767/mcp/agents?callerAgentId=agent-1",
+            url: "http://127.0.0.1:6767/_internal/mcp/agents?callerAgentId=agent-1",
           },
           "my.dotted": {
             url: "http://127.0.0.1:8080/mcp",
@@ -2323,7 +3029,42 @@ describe("Codex app-server provider", () => {
     }
   });
 
-  test("preapproves only granted tools on the injected Codex MCP server", async () => {
+  test("preapproves the paseo speak tool in voice mode without restricting the server", async () => {
+    const appServer = createFakeCodexAppServer();
+    const session = await createProviderWithFakeAppServer(appServer).createSession(
+      createConfig({
+        modeId: "auto",
+        mcpServers: {
+          paseo: {
+            type: "http",
+            url: "http://127.0.0.1:6767/_internal/mcp/agents?callerAgentId=agent-1",
+          },
+        },
+        toolPolicy: buildVoiceModeToolPolicy(undefined),
+      }),
+    );
+    try {
+      await session.startTurn("say hello");
+      const threadStart = appServer.requests().find((req) => req.method === "thread/start");
+      const startConfig = (threadStart?.params as { config?: Record<string, unknown> } | undefined)
+        ?.config;
+      expect(startConfig).toEqual({
+        "mcp_servers.paseo": {
+          url: "http://127.0.0.1:6767/_internal/mcp/agents?callerAgentId=agent-1",
+          tools: { speak: { approval_mode: "approve" } },
+        },
+      });
+      expect(startConfig).not.toHaveProperty("mcp_servers");
+      expect(startConfig?.["mcp_servers.paseo"]).not.toHaveProperty("enabled_tools");
+      expect(startConfig?.["mcp_servers.paseo"]).not.toHaveProperty("default_tools_approval_mode");
+      appServer.completeTurn();
+      appServer.assertNoErrors();
+    } finally {
+      await session.close();
+    }
+  });
+
+  test("preapproves granted tools without narrowing the injected Codex MCP server", async () => {
     const session = createSession({
       modeId: undefined,
       providerOptions: { sandbox_mode: "read-only" },
@@ -2354,12 +3095,11 @@ describe("Codex app-server provider", () => {
         sandbox_mode: "read-only",
         "mcp_servers.hub": {
           url: "http://127.0.0.1/hub",
-          enabled_tools: ["finish_execution"],
-          default_tools_approval_mode: "prompt",
           tools: { finish_execution: { approval_mode: "approve" } },
         },
       },
     });
+    expect(turnStart.config?.["mcp_servers.hub"]).not.toHaveProperty("enabled_tools");
     expect(turnStart.config).not.toHaveProperty("mcp_servers");
     expect(
       (turnStart.config?.["mcp_servers.hub"] as { tools?: Record<string, unknown> } | undefined)
@@ -2917,6 +3657,44 @@ describe("Codex app-server provider", () => {
       resolution: { behavior: "deny", interrupt: true },
     });
     await session.close();
+  });
+
+  test("asks to run an MCP tool by its server and tool", async () => {
+    const appServer = createFakeCodexAppServer();
+    const session = new CodexAppServerAgentSession(
+      createConfig({ cwd: "/workspace/project" }),
+      null,
+      createTestLogger(),
+      async () => appServer.child,
+    );
+    await session.connect();
+    const events: AgentStreamEvent[] = [];
+    session.subscribe((event) => events.push(event));
+    const mcp = { server: "test_mcp", tool: "echo_ping" };
+
+    try {
+      const permissionRequested = waitForNextPermission(session);
+      appServer.requestMcpElicitation({
+        threadId: "thread-1",
+        turnId: "turn-1",
+        serverName: "test_mcp",
+        message: 'Allow the test_mcp MCP server to run tool "echo_ping"?',
+        requestedSchema: { type: "object", properties: {} },
+        _meta: { codex_approval_kind: "mcp_tool_call", tool_name: "echo_ping" },
+      });
+      const { request } = await permissionRequested;
+      expect(request).toMatchObject({ name: "test_mcp.echo_ping", kind: "tool", mcp });
+
+      await session.respondToPermission(request.id, { behavior: "deny" });
+
+      expect(events).toContainEqual(
+        expect.objectContaining({
+          item: expect.objectContaining({ name: "test_mcp.echo_ping", mcp, status: "failed" }),
+        }),
+      );
+    } finally {
+      await session.close();
+    }
   });
 
   test("initializes Codex app-server without making Paseo the request originator", async () => {
@@ -3778,7 +4556,7 @@ describe("Codex app-server provider", () => {
         "thread/list",
       ]);
       expect(historyMethods(1)).toEqual(["thread/loaded/list", "thread/resume"]);
-      expect(codex.manager.getTimeline(codex.agentId)).toEqual(projected);
+      expect(await codex.manager.getTimeline(codex.agentId)).toEqual(projected);
     } finally {
       await codex.close();
     }
@@ -3986,12 +4764,91 @@ describe("Codex app-server provider", () => {
       expect(codex.latestAppServer().recordedRollbacks).toEqual([
         { threadId: "forked-thread", numTurns: 1 },
       ]);
-      expect(codex.manager.getTimeline(codex.agentId)).toEqual([
+      expect(await codex.manager.getTimeline(codex.agentId)).toEqual([
         expect.objectContaining({ type: "user_message", messageId: "user-1", text: "First" }),
         expect.objectContaining({ type: "assistant_message", text: "First answer." }),
       ]);
     } finally {
       await codex.close();
+    }
+  });
+
+  test("rewinds a Codex prompt paged by a passive reader after reopening the runtime", async () => {
+    const cwd = await mkdtemp(path.join(tmpdir(), "codex-rewind-paged-"));
+    const storage = new AgentStorage(path.join(cwd, "agents"), createTestLogger());
+    const first = {
+      id: "keep-turn",
+      status: "completed",
+      items: [codexUserItem("keep-prompt", "Keep this"), codexAgentItem("Keep this response.")],
+    };
+    const target = {
+      id: "rewind-turn",
+      status: "completed",
+      items: [
+        codexUserItem("rewind-prompt", "Remove this"),
+        codexAgentItem("Remove this response."),
+      ],
+    };
+    const turns = [
+      first,
+      target,
+      ...Array.from({ length: 110 }, (_, index) => ({
+        id: `later-turn-${index}`,
+        status: "completed",
+        items: [
+          codexUserItem(`later-prompt-${index}`, `Prompt ${index}`),
+          codexAgentItem(`Reply ${index}`),
+        ],
+      })),
+    ];
+    const codex = createReopenableCodexAgent({}, storage, {
+      workspace: cwd,
+      appServerHandlers: fakeCodexThreadHistory({
+        "saved-thread": { historyMode: "paginated", turns },
+        "forked-thread": { historyMode: "paginated", turns: [first] },
+      }),
+    });
+    const { manager, agentId, handle, config } = codex;
+    try {
+      await manager.resumeAgentFromPersistence(handle, config, agentId);
+      const recent = await manager.fetchTimeline(agentId, { direction: "tail", limit: 200 });
+      expect(recent.hasOlder).toBe(true);
+      expect(recent.rows).not.toContainEqual(
+        expect.objectContaining({ item: expect.objectContaining({ messageId: "rewind-prompt" }) }),
+      );
+      await manager.closeAgent(agentId);
+      const earlier = await manager.fetchTimeline(agentId, {
+        direction: "before",
+        cursor: { epoch: recent.epoch, seq: recent.startSeq! },
+        limit: 200,
+      });
+      expect(earlier.rows).toContainEqual(
+        expect.objectContaining({ item: expect.objectContaining({ messageId: "rewind-prompt" }) }),
+      );
+      expect(manager.getAgent(agentId)).toBeNull();
+      expect(codex.latestAppServer().requests()).not.toContainEqual(
+        expect.objectContaining({ method: "thread/resume" }),
+      );
+      await manager.resumeAgentFromPersistence(handle, config, agentId);
+      const writer = codex.latestAppServer();
+      await manager.rewind(agentId, "rewind-prompt", "conversation");
+      expect(writer.requests()).toContainEqual(
+        expect.objectContaining({
+          method: "thread/fork",
+          params: expect.objectContaining({
+            threadId: "saved-thread",
+            beforeTurnId: "rewind-turn",
+          }),
+        }),
+      );
+      expect(await manager.getTimeline(agentId)).toEqual([
+        expect.objectContaining({ type: "user_message", messageId: "keep-prompt" }),
+        expect.objectContaining({ type: "assistant_message", text: "Keep this response." }),
+      ]);
+    } finally {
+      await codex.close();
+      await storage.flush();
+      rmSync(cwd, { recursive: true, force: true });
     }
   });
 
@@ -4018,9 +4875,9 @@ describe("Codex app-server provider", () => {
     });
     try {
       const initial = await codex.loadCloseAndReopen();
-      expect(
-        initial.filter((item) => item.type === "tool_call").map((item) => item.callId),
-      ).toEqual(["codex-subagent:child-thread"]);
+      const originalCalls = initial.filter((item) => item.type === "tool_call");
+      expect(originalCalls).toHaveLength(1);
+      const [originalCall] = originalCalls;
       const appServer = codex.latestAppServer();
 
       const run = codex.manager.runAgent(codex.agentId, "Ask the child again");
@@ -4044,25 +4901,23 @@ describe("Codex app-server provider", () => {
       appServer.completeTurn({ threadId: "saved-thread" });
       await run;
 
-      const toolCalls = codex.manager
-        .getTimeline(codex.agentId)
-        .filter((item) => item.type === "tool_call");
-      expect(new Set(toolCalls.map((item) => item.callId))).toEqual(
-        new Set(["codex-subagent:child-thread"]),
+      const toolCalls = (await codex.manager.getTimeline(codex.agentId)).filter(
+        (item) => item.type === "tool_call",
       );
-      expect(toolCalls.at(-1)).toMatchObject({
-        callId: "codex-subagent:child-thread",
+      expect(toolCalls.map((item) => item.callId)).toEqual([originalCall.callId]);
+      expect(toolCalls.at(-1)).toMatchObject({ callId: originalCall.callId, status: "completed" });
+      expect(await codex.manager.getProviderSubagent(codex.agentId, "child-thread")).toMatchObject({
+        toolCallId: originalCall.callId,
         status: "completed",
       });
-      expect(codex.manager.getProviderSubagent(codex.agentId, "child-thread")).toMatchObject({
+      expect(await codex.manager.getProviderSubagent(codex.agentId, "child-thread")).toMatchObject({
         toolCallId: "codex-subagent:child-thread",
         status: "completed",
       });
-      await codex.manager.hydrateProviderSubagentTimeline(codex.agentId, "child-thread");
       expect(
-        (
-          await codex.manager.fetchProviderSubagentTimelinePage(codex.agentId, "child-thread")
-        ).rows.map((row) => row.item),
+        (await codex.manager.fetchProviderSubagentTimeline(codex.agentId, "child-thread")).rows.map(
+          (row) => row.item,
+        ),
       ).toEqual([
         expect.objectContaining({ type: "assistant_message", text: "Child started." }),
         expect.objectContaining({ type: "assistant_message", text: "Child replied." }),
@@ -4071,6 +4926,177 @@ describe("Codex app-server provider", () => {
       await codex.close();
     }
   });
+
+  test("keeps a legacy child spawned live on its original card after owned reopen", async () => {
+    const { manager, agentId, handle, config, latestAppServer, close } = createReopenableCodexAgent(
+      {},
+      undefined,
+      {
+        appServerHandlers: fakeCodexThreadHistory({
+          "saved-thread": { historyMode: "paginated", turns: [] },
+          "child-thread": {
+            historyMode: "paginated",
+            turns: [
+              { id: "child-turn", completedAt: 1, items: [codexAgentItem("Child started.")] },
+            ],
+          },
+        }),
+      },
+    );
+    const spawnId = "legacy-live-spawn";
+    try {
+      await manager.resumeAgentFromPersistence(handle, config, agentId);
+      const app = latestAppServer();
+      const run = manager.runAgent(agentId, "Delegate");
+      await app.waitForTurnStart();
+      app.startsTurn({ threadId: "saved-thread", turnId: "legacy-first-turn" });
+      app.child.stdout.write(
+        JSON.stringify({
+          method: "item/completed",
+          params: {
+            threadId: "saved-thread",
+            turnId: "legacy-first-turn",
+            item: {
+              type: "collabAgentToolCall",
+              id: spawnId,
+              tool: "spawnAgent",
+              status: "completed",
+              receiverThreadIds: ["child-thread"],
+              agentsStates: { "child-thread": { status: "completed" } },
+            },
+          },
+        }) + "\n",
+      );
+      app.completeTurn({ threadId: "saved-thread" });
+      await run;
+      const cards = async () =>
+        (await manager.getTimelineRows(agentId)).filter(({ item }) => item.type === "tool_call");
+      const [spawn] = await cards();
+      expect(spawn?.item).toMatchObject({
+        callId: spawnId,
+        metadata: { codexChildSpawn: true, codexLegacyChildCall: true },
+      });
+      expect(await manager.getProviderSubagent(agentId, "child-thread")).toMatchObject({
+        toolCallId: spawnId,
+      });
+
+      await manager.closeAgent(agentId);
+      await manager.resumeAgentFromPersistence(handle, config, agentId);
+      const reopened = latestAppServer();
+      const followUp = manager.runAgent(agentId, "Ask the same child again");
+      await reopened.waitForTurnStart();
+      reopened.startsTurn({ threadId: "saved-thread", turnId: "legacy-second-turn" });
+      reopened.beginsSubAgentActivity({
+        callId: "legacy-interaction",
+        threadId: "child-thread",
+        parentThreadId: "saved-thread",
+        kind: "interacted",
+        agentPath: "/root/child",
+      });
+      await expect.poll(cards).toMatchObject([
+        {
+          item: {
+            callId: spawnId,
+            status: "running",
+            detail: { subAgentType: "Child" },
+          },
+        },
+      ]);
+      expect((await cards())[0]?.seq).toBeGreaterThan(spawn!.seq);
+      reopened.completeTurn({ threadId: "saved-thread" });
+      await followUp;
+    } finally {
+      await close();
+    }
+  });
+
+  test.each(["owned", "replayed"] as const)(
+    "settles only the completed receiver of a shared legacy spawn (%s)",
+    async (source) => {
+      const handle = archivedThreadHandle();
+      const spawnId = "legacy-shared-spawn";
+      const childIds = ["first-child", "second-child"];
+      const runningTurn = { id: "child-turn", status: "inProgress", items: [] };
+      const app = createFakeCodexAppServer(
+        fakeCodexThreadHistory({
+          [handle.sessionId]: {
+            historyMode: "paginated",
+            turns: [
+              {
+                id: "parent-turn",
+                completedAt: 1,
+                items: [
+                  {
+                    type: "collabAgentToolCall",
+                    id: spawnId,
+                    tool: "spawnAgent",
+                    status: "completed",
+                    receiverThreadIds: childIds,
+                    agentsStates: Object.fromEntries(
+                      childIds.map((id) => [id, { status: "running" }]),
+                    ),
+                  },
+                ],
+              },
+            ],
+          },
+          "first-child": { historyMode: "paginated", turns: [runningTurn] },
+          "second-child": { historyMode: "paginated", turns: [runningTurn] },
+        }),
+      );
+      const provider = createProviderWithFakeAppServer(app);
+      const session = await provider.resumeSession(handle, undefined, undefined, {
+        loadHistory: source === "replayed",
+        ownedChildren:
+          source === "replayed"
+            ? undefined
+            : childIds.map((id) => ({
+                id,
+                parentAgentId: "00000000-0000-4000-8000-000000000001",
+                parentSubagentId: null,
+                provider: "codex",
+                title: id,
+                description: null,
+                status: "running",
+                createdAt: "2026-01-01T00:00:00.000Z",
+                updatedAt: "2026-01-01T00:00:00.000Z",
+                toolCallId: spawnId,
+                cwd: null,
+                subtitle: null,
+              })),
+      });
+      try {
+        const completed: Array<{ id: string; toolCallId?: string | null }> = [];
+        session.subscribe((event) => {
+          if (
+            event.type === "provider_subagent" &&
+            event.event.type === "upsert" &&
+            event.event.status === "completed"
+          ) {
+            completed.push({ id: event.event.id, toolCallId: event.event.toolCallId });
+          }
+        });
+        expect(completed).toEqual([]);
+
+        const card = waitForTimelineToolCall(session, spawnId);
+        app.completeTurn({ threadId: "first-child" });
+        await expect(card).resolves.toMatchObject({
+          item: { callId: spawnId, status: "completed" },
+        });
+        expect(completed).toEqual([{ id: "first-child", toolCallId: spawnId }]);
+
+        const sibling = waitForTimelineToolCall(session, spawnId);
+        app.completeTurn({ threadId: "second-child" });
+        await expect(sibling).resolves.toMatchObject({
+          item: { callId: spawnId, status: "completed" },
+        });
+        expect(completed).toEqual(childIds.map((id) => ({ id, toolCallId: spawnId })));
+        app.assertNoErrors();
+      } finally {
+        await session.close();
+      }
+    },
+  );
 
   test("closes Codex app-server when an interactive resume fails", async () => {
     const appServer = createFakeCodexAppServer({
@@ -4271,6 +5297,102 @@ describe("Codex app-server provider", () => {
     await session.close();
   });
 
+  test.each([false, true])(
+    "verifies legacy pending native questions before rewinding owned history (missing=%s)",
+    async (missing) => {
+      const question = (id: string) => ({
+        type: "agentMessage",
+        id,
+        delivery: "async",
+        questions: [{ title: "Which answer?" }],
+      });
+      const keep = {
+        id: "kept-turn",
+        status: "completed",
+        items: [
+          codexUserItem("kept-prompt", "Keep this"),
+          ...(missing ? [] : [question("kept-question")]),
+        ],
+      };
+      const appServer = createFakeCodexAppServer(
+        fakeCodexThreadHistory({
+          "archived-thread-id": {
+            historyMode: "paginated",
+            turns: [
+              keep,
+              {
+                id: "removed-turn",
+                completedAt: 1,
+                items: [
+                  codexUserItem("rewind-target", "Remove this"),
+                  question("removed-question"),
+                ],
+              },
+              {
+                id: "later-turn",
+                completedAt: 1,
+                items: Array.from({ length: 200 }, (_, index) => ({
+                  type: "agentMessage",
+                  id: `later-${index}`,
+                  text: "Later context",
+                })),
+              },
+            ],
+          },
+          "forked-thread": { historyMode: "paginated", turns: [keep] },
+        }),
+      );
+      const handle = archivedThreadHandle();
+      const session = await createProviderWithFakeAppServer(appServer).resumeSession(
+        {
+          ...handle,
+          metadata: {
+            ...handle.metadata,
+            asyncQuestions: [
+              { item: question("kept-question") },
+              { item: question("removed-question") },
+            ],
+            historyState: {
+              cursors: {},
+              userTurns: [
+                ["kept-prompt", "kept-turn"],
+                ["rewind-target", "removed-turn"],
+              ],
+            },
+          },
+        },
+        undefined,
+        undefined,
+        { loadHistory: false },
+      );
+      try {
+        expect(appServer.requests().filter(({ method }) => method === "thread/items/list")).toEqual(
+          [],
+        );
+        expect(session.getPendingPermissions()).toHaveLength(2);
+        if (missing) {
+          await expect(session.revertConversation!({ messageId: "rewind-target" })).rejects.toThrow(
+            "locate pending questions before rewind",
+          );
+          expect(appServer.requests().filter(({ method }) => method === "thread/fork")).toEqual([]);
+          expect(session.getPendingPermissions()).toHaveLength(2);
+        } else {
+          await expect(
+            session.revertConversation!({ messageId: "rewind-target" }),
+          ).resolves.toEqual({
+            kind: "at_target",
+          });
+          expect(session.getPendingPermissions().map(({ id }) => id)).toEqual([
+            "permission-kept-question",
+          ]);
+        }
+        appServer.assertNoErrors();
+      } finally {
+        await session.close();
+      }
+    },
+  );
+
   test("rewinds a legacy conversation with a bounded fork on Codex without thread/rollback", async () => {
     const appServer = createFakeCodexAppServer({
       initialize: () => ({ userAgent: "paseo/0.159.0 (Ubuntu 26.4.0; x86_64) (paseo; 0)" }),
@@ -4333,6 +5455,89 @@ describe("Codex app-server provider", () => {
     });
     appServer.assertNoErrors();
     await session.close();
+  });
+
+  test("a steered prompt's rewind reports the native turn the fork removed, and the timeline keeps what Codex kept", async () => {
+    const appServer = createFakeCodexAppServer({
+      initialize: () => ({ userAgent: "paseo/0.159.0 (Ubuntu 26.4.0; x86_64) (paseo; 0)" }),
+      "thread/read": () => ({
+        thread: { id: "thread-1", historyMode: "legacy", turns: [] },
+      }),
+      "thread/rollback": () => ({
+        __jsonRpcError: {
+          code: -32600,
+          message: "Invalid request: unknown variant `thread/rollback`",
+        },
+      }),
+    });
+    const session = new CodexAppServerAgentSession(
+      createConfig({ cwd: "/workspace/project" }),
+      null,
+      createTestLogger(),
+      async () => appServer.child,
+    );
+
+    await session.startTurn("remember zero");
+    emitCodexUserMessage(appServer, {
+      id: "codex-zero",
+      text: "remember zero",
+      turnId: "turn-zero",
+    });
+    appServer.completeTurn();
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    await session.startTurn("remember first");
+    emitCodexUserMessage(appServer, {
+      id: "codex-first",
+      text: "remember first",
+      turnId: "turn-first",
+    });
+    // A steer joins the running native turn.
+    emitCodexUserMessage(appServer, {
+      id: "codex-second",
+      text: "remember second",
+      turnId: "turn-first",
+    });
+    appServer.completeTurn();
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    await new Promise<void>((resolve) => setImmediate(resolve));
+
+    const cut = await session.revertConversation({ messageId: "codex-second" });
+
+    expect(
+      appServer
+        .requests()
+        .filter((request) => request.method === "thread/fork")
+        .map((request) => (request.params as { beforeTurnId?: string }).beforeTurnId),
+    ).toEqual(["turn-first"]);
+    expect(cut).toEqual({ kind: "after", retainedMessageId: "codex-zero" });
+
+    const timeline = new AgentTimeline();
+    const scope = { agentId: "agent" };
+    await timeline.create(scope);
+    await timeline.append(scope, [
+      prompt("zero"),
+      { item: { type: "assistant_message", text: "reply zero" } },
+      prompt("first"),
+      prompt("second"),
+      { item: { type: "assistant_message", text: "reply second" } },
+    ]);
+    const intent = await timeline.beginRewind(scope, "second");
+    await timeline.recordRewindCut(scope, intent.id, cut);
+    await timeline.completeRewind(scope, intent.id);
+    expect((await timeline.readRows(scope)).map((row) => row.item)).toEqual([
+      { type: "user_message", text: "zero", messageId: "zero" },
+      { type: "assistant_message", text: "reply zero" },
+    ]);
+    appServer.assertNoErrors();
+    await session.close();
+
+    function prompt(name: string): TimelineEntry {
+      return {
+        item: { type: "user_message", text: name, messageId: name },
+        providerMessageId: `codex-${name}`,
+      };
+    }
   });
 
   test("keeps a background terminal controllable on its original thread after rewind", async () => {
@@ -4500,7 +5705,10 @@ describe("Codex app-server provider", () => {
           daemonAppendSystemPrompt: "Daemon instructions",
           pluginAppendSystemPrompt: ["Plugin instructions"],
           mcpServers: {
-            paseo: { type: "http", url: "http://127.0.0.1:6767/mcp/agents?callerAgentId=agent-1" },
+            paseo: {
+              type: "http",
+              url: "http://127.0.0.1:6767/_internal/mcp/agents?callerAgentId=agent-1",
+            },
           },
         }),
         null,
@@ -4556,7 +5764,7 @@ describe("Codex app-server provider", () => {
         expect.objectContaining({
           ...customCodexConfig,
           "mcp_servers.paseo": expect.objectContaining({
-            url: "http://127.0.0.1:6767/mcp/agents?callerAgentId=agent-1",
+            url: "http://127.0.0.1:6767/_internal/mcp/agents?callerAgentId=agent-1",
           }),
         }),
       ]);
@@ -4567,7 +5775,7 @@ describe("Codex app-server provider", () => {
   );
 
   test("correlates a Codex user message with the submitting client message", async () => {
-    const appServer = createFakeCodexAppServer();
+    const appServer = createFakeCodexAppServer({ "turn/start": () => ({}) });
     const session = new CodexAppServerAgentSession(
       createConfig({ cwd: "/workspace/project" }),
       null,
@@ -4625,6 +5833,13 @@ describe("Codex app-server provider", () => {
           requires_openai_auth: false,
           wire_api: "responses",
         },
+        "codex-iisb": {
+          name: "Custom Codex",
+          base_url: "https://custom-relay.example.com/v1",
+          env_key: "OPENAI_API_KEY",
+          requires_openai_auth: false,
+          wire_api: "responses",
+        },
       },
     });
   });
@@ -4639,6 +5854,9 @@ describe("Codex app-server provider", () => {
       model_provider: "paseo:codex-custom",
       model_providers: {
         "paseo:codex-custom": expect.objectContaining({
+          base_url: "https://custom-relay.example.com/v1",
+        }),
+        "codex-custom": expect.objectContaining({
           base_url: "https://custom-relay.example.com/v1",
         }),
       },
@@ -5060,6 +6278,326 @@ describe("Codex app-server provider", () => {
     );
   });
 
+  test("resolves inline, repeated, and punctuated Codex skill mentions into app-server skill input", async () => {
+    const appServer = createFakeCodexAppServer({
+      "skills/list": () => ({
+        data: [
+          {
+            cwd: "/workspace/project",
+            skills: [
+              {
+                name: "marker-skill",
+                description: "Marker skill.",
+                path: "/workspace/skills/marker-skill/SKILL.md",
+              },
+              {
+                name: "second-skill",
+                description: "Second skill.",
+                path: "/workspace/skills/second-skill/SKILL.md",
+              },
+            ],
+            errors: [],
+          },
+        ],
+      }),
+    });
+    const session = new CodexAppServerAgentSession(
+      createConfig({ cwd: "/workspace/project" }),
+      null,
+      createTestLogger(),
+      async () => appServer.child,
+    );
+    try {
+      await session.startTurn(
+        "Answer briefly using /marker-skill, then /second-skill. Re-check /marker-skill!",
+      );
+
+      const turnStart = appServer.requests().find((request) => request.method === "turn/start");
+      expect(turnStart?.params).toEqual(
+        expect.objectContaining({
+          input: [
+            {
+              type: "skill",
+              name: "marker-skill",
+              path: "/workspace/skills/marker-skill/SKILL.md",
+            },
+            {
+              type: "skill",
+              name: "second-skill",
+              path: "/workspace/skills/second-skill/SKILL.md",
+            },
+            {
+              type: "text",
+              text: "Answer briefly using $marker-skill, then $second-skill. Re-check $marker-skill!",
+              text_elements: [],
+            },
+          ],
+        }),
+      );
+      appServer.assertNoErrors();
+    } finally {
+      await session.close();
+    }
+  });
+
+  test("resolves Codex skill mentions in prompts carrying attachments without touching chat_history or attachment text", async () => {
+    const appServer = createFakeCodexAppServer({
+      "skills/list": () => ({
+        data: [
+          {
+            cwd: "/workspace/project",
+            skills: [
+              {
+                name: "marker-skill",
+                description: "Marker skill.",
+                path: "/workspace/skills/marker-skill/SKILL.md",
+              },
+              {
+                name: "history-skill",
+                description: "History skill.",
+                path: "/workspace/skills/history-skill/SKILL.md",
+              },
+            ],
+            errors: [],
+          },
+        ],
+      }),
+    });
+    const session = new CodexAppServerAgentSession(
+      createConfig({ cwd: "/workspace/project" }),
+      null,
+      createTestLogger(),
+      async () => appServer.child,
+    );
+    try {
+      await session.startTurn([
+        {
+          type: "text",
+          mimeType: "text/plain",
+          contextKind: "chat_history",
+          text: "Previous conversation mentioned /history-skill",
+        },
+        {
+          type: "text",
+          text: "/marker-skill inspect this screenshot",
+        },
+        {
+          type: "image",
+          mimeType: "image/png",
+          data: ONE_BY_ONE_PNG_BASE64,
+        },
+        {
+          type: "text",
+          mimeType: "text/plain",
+          title: "Snippet",
+          text: "Attached note mentioning /history-skill",
+        },
+      ]);
+
+      const turnStart = appServer.requests().find((request) => request.method === "turn/start");
+      const input = (turnStart?.params as { input?: Array<Record<string, unknown>> })?.input ?? [];
+      const localImage = input.find((item) => item.type === "localImage");
+      try {
+        expect(input).toEqual([
+          {
+            type: "skill",
+            name: "marker-skill",
+            path: "/workspace/skills/marker-skill/SKILL.md",
+          },
+          {
+            type: "text",
+            text: "Previous conversation mentioned /history-skill",
+            text_elements: [],
+          },
+          {
+            type: "text",
+            text: "$marker-skill inspect this screenshot",
+            text_elements: [],
+          },
+          {
+            type: "localImage",
+            path: expect.any(String),
+          },
+          {
+            type: "text",
+            text: "Attached note mentioning /history-skill",
+            text_elements: [],
+          },
+        ]);
+        appServer.assertNoErrors();
+      } finally {
+        if (typeof localImage?.path === "string") {
+          rmSync(localImage.path, { force: true });
+        }
+      }
+    } finally {
+      await session.close();
+    }
+  });
+
+  test("leaves file paths like /docs/api.md untouched and skips skills/list when no mention candidate exists", async () => {
+    const appServer = createFakeCodexAppServer({
+      "skills/list": () => ({
+        data: [
+          {
+            cwd: "/workspace/project",
+            skills: [
+              {
+                name: "docs",
+                description: "Docs skill.",
+                path: "/workspace/skills/docs/SKILL.md",
+              },
+            ],
+            errors: [],
+          },
+        ],
+      }),
+    });
+    const session = new CodexAppServerAgentSession(
+      createConfig({ cwd: "/workspace/project" }),
+      null,
+      createTestLogger(),
+      async () => appServer.child,
+    );
+    try {
+      await session.connect();
+      const skillListsBeforeTurn = appServer
+        .requests()
+        .filter((request) => request.method === "skills/list").length;
+
+      await session.startTurn("Check /docs/api.md before replying.");
+
+      expect(
+        appServer.requests().filter((request) => request.method === "skills/list").length,
+      ).toBe(skillListsBeforeTurn);
+      const turnStart = appServer.requests().find((request) => request.method === "turn/start");
+      expect(turnStart?.params).toEqual(
+        expect.objectContaining({
+          input: [
+            {
+              type: "text",
+              text: "Check /docs/api.md before replying.",
+              text_elements: [],
+            },
+          ],
+        }),
+      );
+      appServer.assertNoErrors();
+    } finally {
+      await session.close();
+    }
+  });
+
+  test("does not resolve disabled Codex skills mentioned inline", async () => {
+    const appServer = createFakeCodexAppServer({
+      "skills/list": () => ({
+        data: [
+          {
+            cwd: "/workspace/project",
+            skills: [
+              {
+                name: "disabled-skill",
+                description: "Disabled skill.",
+                path: "/workspace/skills/disabled-skill/SKILL.md",
+                enabled: false,
+              },
+            ],
+            errors: [],
+          },
+        ],
+      }),
+    });
+    const session = new CodexAppServerAgentSession(
+      createConfig({ cwd: "/workspace/project" }),
+      null,
+      createTestLogger(),
+      async () => appServer.child,
+    );
+    try {
+      await session.startTurn("Use /disabled-skill please.");
+
+      const turnStart = appServer.requests().find((request) => request.method === "turn/start");
+      expect(turnStart?.params).toEqual(
+        expect.objectContaining({
+          input: [
+            {
+              type: "text",
+              text: "Use /disabled-skill please.",
+              text_elements: [],
+            },
+          ],
+        }),
+      );
+      appServer.assertNoErrors();
+    } finally {
+      await session.close();
+    }
+  });
+
+  test("resolves Codex skill mentions in /prompts:* arguments while keeping saved template text literal", async () => {
+    const codexHome = await mkdtemp(path.join(tmpdir(), "codex-custom-prompt-skill-"));
+    mkdirSync(path.join(codexHome, "prompts"), { recursive: true });
+    writeFileSync(
+      path.join(codexHome, "prompts", "review.md"),
+      "---\ndescription: Review with args\n---\n\nKeep /docs literal and review: $ARGUMENTS\n",
+      "utf8",
+    );
+    const appServer = createFakeCodexAppServer({
+      "skills/list": () => ({
+        data: [
+          {
+            cwd: "/workspace/project",
+            skills: [
+              {
+                name: "marker-skill",
+                description: "Marker skill.",
+                path: "/workspace/skills/marker-skill/SKILL.md",
+              },
+              {
+                name: "docs",
+                description: "Docs skill.",
+                path: "/workspace/skills/docs/SKILL.md",
+              },
+            ],
+            errors: [],
+          },
+        ],
+      }),
+    });
+    const session = new CodexAppServerAgentSession(
+      createConfig({ cwd: "/workspace/project" }),
+      null,
+      createTestLogger(),
+      async () => appServer.child,
+      { codexHome },
+    );
+    try {
+      await session.startTurn("/prompts:review Use /marker-skill.");
+
+      const turnStart = appServer.requests().find((request) => request.method === "turn/start");
+      expect(turnStart?.params).toEqual(
+        expect.objectContaining({
+          input: [
+            {
+              type: "skill",
+              name: "marker-skill",
+              path: "/workspace/skills/marker-skill/SKILL.md",
+            },
+            {
+              type: "text",
+              text: expect.stringContaining("Keep /docs literal and review: Use $marker-skill."),
+              text_elements: [],
+            },
+          ],
+        }),
+      );
+      appServer.assertNoErrors();
+    } finally {
+      await session.close();
+      rmSync(codexHome, { recursive: true, force: true });
+    }
+  });
+
   test("lists project skill commands when app-server receives the project cwd in cwds", async () => {
     const commands = await listCommandsFromFakeCodex([
       {
@@ -5069,6 +6607,8 @@ describe("Codex app-server provider", () => {
       },
     ]);
 
+    // This wrapped CLI predates support for goals.
+    expect(commands.map((command) => command.name)).not.toContain("goal");
     expect(commands).toContainEqual({
       name: "project-skill-discovery-regression",
       description: "A skill discovered from this project.",
@@ -5601,6 +7141,7 @@ describe("Codex app-server provider", () => {
           name: "Sub-agent",
           status: "running",
           error: null,
+          metadata: { codexChildSpawn: true, codexLegacyChildCall: true },
           detail: {
             type: "sub_agent",
             subAgentType: "Sub-agent",
@@ -5689,10 +7230,11 @@ describe("Codex app-server provider", () => {
     expect(providerEvents).toContainEqual({
       type: "timeline",
       id: "child-thread-1",
+      completeNativeReply: true,
       item: {
         type: "assistant_message",
         messageId: "child-message-1",
-        text: " the path.",
+        text: "Found the path.",
       },
     });
     expect(providerEvents.at(-1)).toMatchObject({
@@ -6541,6 +8083,41 @@ describe("Codex app-server provider", () => {
     });
   });
 
+  test.each([
+    { exitCode: 1, stderr: "", message: "Command exited with code 1" },
+    { exitCode: null, stderr: "", message: "Command failed" },
+    { exitCode: 1, stderr: "Invocation denied", message: "Invocation denied" },
+  ])("reports exec notification failure: $message", async ({ exitCode, stderr, message }) => {
+    const session = createSession();
+    const events: AgentStreamEvent[] = [];
+    session.subscribe((event) => events.push(event));
+
+    await asInternals(session).handleNotification("codex/event/exec_command_begin", {
+      msg: { type: "exec_command_begin", call_id: "search", command: "rg missing existing.txt" },
+    });
+    await asInternals(session).handleNotification("codex/event/exec_command_end", {
+      msg: {
+        type: "exec_command_end",
+        call_id: "search",
+        command: "rg missing existing.txt",
+        aggregated_output: "diagnostic output",
+        exit_code: exitCode,
+        success: false,
+        stderr,
+      },
+    });
+
+    expect(events.at(-1)).toMatchObject({
+      type: "timeline",
+      item: {
+        callId: "search",
+        status: "failed",
+        error: { message },
+        detail: { type: "shell", command: "rg missing existing.txt", output: "diagnostic output" },
+      },
+    });
+  });
+
   test("routes msg-scoped legacy Codex events to their child thread", async () => {
     const session = createSession();
     const events: AgentStreamEvent[] = [];
@@ -6669,12 +8246,14 @@ describe("Codex app-server provider", () => {
     }
   });
 
-  test("reports when Codex rejects a foreground turn interrupt", async () => {
+  test("does not kill app-server on a transient turn/interrupt RPC error", async () => {
     const appServer = createFakeCodexAppServer({
-      "turn/interrupt": async () => {
-        throw new Error("A foreground turn is already active");
-      },
+      "turn/interrupt": async () => ({
+        __jsonRpcError: { code: -32603, message: "internal interrupt failure" },
+      }),
     });
+    const exitSignals: Array<NodeJS.Signals | null> = [];
+    appServer.child.once("exit", (_code, signal) => exitSignals.push(signal));
     const session = new CodexAppServerAgentSession(
       createConfig({ cwd: "/workspace/project" }),
       null,
@@ -6688,10 +8267,10 @@ describe("Codex app-server provider", () => {
       appServer.startsTurn({ threadId: "thread-1", turnId: "turn-waiting-for-child" });
       await new Promise<void>((resolve) => setImmediate(resolve));
 
-      await expect(session.interrupt()).rejects.toThrow("A foreground turn is already active");
+      await expect(session.interrupt()).rejects.toThrow("internal interrupt failure");
+      expect(exitSignals).toEqual([]);
 
       appServer.completeTurn();
-      await new Promise<void>((resolve) => setImmediate(resolve));
       await resultPromise;
       appServer.assertNoErrors();
     } finally {
@@ -6813,6 +8392,7 @@ describe("Codex app-server provider", () => {
   test("waits for Codex to identify an accepted turn before interrupting it", async () => {
     const interruptedTurns: unknown[] = [];
     const appServer = createFakeCodexAppServer({
+      "turn/start": () => ({}),
       "turn/interrupt": async (params) => {
         interruptedTurns.push(params);
         return {};
@@ -6825,6 +8405,9 @@ describe("Codex app-server provider", () => {
       async () => appServer.child,
     );
 
+    const events: AgentStreamEvent[] = [];
+    session.subscribe((event) => events.push(event));
+
     try {
       const resultPromise = session.run("Start working.");
       await appServer.waitForTurnStart();
@@ -6832,11 +8415,56 @@ describe("Codex app-server provider", () => {
       const interruptPromise = session.interrupt();
       appServer.startsTurn({ threadId: "thread-1", turnId: "turn-identified-late" });
       await appServer.waitForRequest("turn/interrupt");
-      appServer.completeTurn();
+      appServer.completeTurn({ status: "interrupted" });
       await interruptPromise;
 
       expect(interruptedTurns).toEqual([{ threadId: "thread-1", turnId: "turn-identified-late" }]);
       await resultPromise;
+      expect(events).toContainEqual(expect.objectContaining({ type: "turn_canceled" }));
+      appServer.assertNoErrors();
+    } finally {
+      await session.close();
+    }
+  });
+
+  test("does not report idle while waiting for the native turn to interrupt during startup", async () => {
+    const interruptedTurns: unknown[] = [];
+    const appServer = createFakeCodexAppServer({
+      "turn/start": () => ({}),
+      "turn/interrupt": (params) => {
+        interruptedTurns.push(params);
+        return {};
+      },
+    });
+    const session = new CodexAppServerAgentSession(
+      createConfig({ cwd: "/workspace/project" }),
+      null,
+      createTestLogger(),
+      async () => appServer.child,
+    );
+
+    const events: AgentStreamEvent[] = [];
+    session.subscribe((event) => events.push(event));
+
+    try {
+      const resultPromise = session.run("Start working.");
+      await appServer.waitForTurnStart();
+
+      let interruptSettled = false;
+      const interruptPromise = session.interrupt().finally(() => {
+        interruptSettled = true;
+      });
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      expect(interruptSettled).toBe(false);
+      expect(interruptedTurns).toEqual([]);
+
+      appServer.startsTurn({ threadId: "thread-1", turnId: "turn-identified-late" });
+      await appServer.waitForRequest("turn/interrupt");
+      expect(interruptedTurns).toEqual([{ threadId: "thread-1", turnId: "turn-identified-late" }]);
+      appServer.completeTurn({ status: "interrupted" });
+      await interruptPromise;
+      await resultPromise;
+      expect(events).toContainEqual(expect.objectContaining({ type: "turn_canceled" }));
       appServer.assertNoErrors();
     } finally {
       await session.close();
@@ -6844,13 +8472,7 @@ describe("Codex app-server provider", () => {
   });
 
   test("acknowledges interruption when the accepted turn terminates before identification", async () => {
-    const interruptedTurns: unknown[] = [];
-    const appServer = createFakeCodexAppServer({
-      "turn/interrupt": async (params) => {
-        interruptedTurns.push(params);
-        return {};
-      },
-    });
+    const appServer = createFakeCodexAppServer();
     const session = new CodexAppServerAgentSession(
       createConfig({ cwd: "/workspace/project" }),
       null,
@@ -6867,7 +8489,6 @@ describe("Codex app-server provider", () => {
 
       await expect(interruptPromise).resolves.toBeUndefined();
       await resultPromise;
-      expect(interruptedTurns).toEqual([]);
       appServer.assertNoErrors();
     } finally {
       await session.close();
@@ -6903,12 +8524,14 @@ describe("Codex app-server provider", () => {
 
     try {
       await appServer.waitForRequest("thread/start");
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
       let interruptSettled = false;
-      const interruptPromise = session.interrupt().then(() => {
+      const interruptPromise = session.interrupt().finally(() => {
         interruptSettled = true;
-        return undefined;
       });
-      await new Promise((resolve) => setTimeout(resolve, 0));
+      // Keep the rejection observed while advancing past the interrupt RPC grace.
+      void interruptPromise.catch(() => undefined);
+      await vi.advanceTimersByTimeAsync(3_000);
       expect(interruptSettled).toBe(false);
 
       threadStart.resolve({ thread: { id: "thread-1" } });
@@ -6919,6 +8542,7 @@ describe("Codex app-server provider", () => {
       );
       appServer.assertNoErrors();
     } finally {
+      vi.useRealTimers();
       threadStart.resolve({ thread: { id: "thread-1" } });
       const nativeStart = await appServer.waitForTurnStart().catch(() => null);
       if (nativeStart) {
@@ -6933,35 +8557,29 @@ describe("Codex app-server provider", () => {
   });
 
   test("interrupts an autonomous Codex turn identified by live notifications", async () => {
-    const session = createSession();
-    const requests: Array<{ method: string; params: unknown }> = [];
-    session.activeForegroundTurnId = null;
-    session.client = {
-      request: async (method, params) => {
-        requests.push({ method, params });
-        return {};
-      },
-    };
+    const appServer = createFakeCodexAppServer({ "turn/interrupt": () => ({}) });
+    const session = new CodexAppServerAgentSession(
+      createConfig({ cwd: "/workspace/project" }),
+      { provider: "codex", sessionId: "thread-1" },
+      createTestLogger(),
+      async () => appServer.child,
+    );
+    try {
+      await session.connect();
+      const started = waitForNextEvent(session, "turn_started");
+      appServer.startsTurn({ threadId: "thread-1", turnId: "autonomous-turn" });
+      await started;
 
-    await asInternals(session).handleNotification("turn/started", {
-      threadId: "test-thread",
-      turn: { id: "autonomous-turn" },
-    });
-
-    const interrupt = session.interrupt();
-    asInternals(session).handleNotification("turn/completed", {
-      threadId: "test-thread",
-      turn: { id: "autonomous-turn", status: "interrupted", items: [] },
-    });
-    await interrupt;
-
-    expect(requests).toContainEqual({
-      method: "turn/interrupt",
-      params: {
-        threadId: "test-thread",
+      const interrupted = session.interrupt();
+      expect(await appServer.waitForRequest("turn/interrupt")).toEqual({
+        threadId: "thread-1",
         turnId: "autonomous-turn",
-      },
-    });
+      });
+      appServer.completeTurn({ status: "interrupted" });
+      await interrupted;
+    } finally {
+      await session.close();
+    }
   });
 
   test("recovers a missing autonomous turn id using only latest-turn metadata", async () => {
@@ -7295,230 +8913,50 @@ describe("Codex app-server provider", () => {
     });
   });
 
-  test.each([false, true])(
-    "reopens a stored session with no older history (has user message: %s)",
-    async (hasUserMessage) => {
-      const userTurns = hasUserMessage ? [["saved-user", "saved-turn"]] : [];
-      const appServer = createFakeCodexAppServer({
-        "thread/read": () => ({
-          thread: {
-            id: "saved-thread",
-            turns: [
-              {
-                id: "saved-turn",
-                status: "completed",
-                items: hasUserMessage
-                  ? [
-                      {
-                        type: "userMessage",
-                        id: "saved-user",
-                        content: [{ type: "text", text: "Hello" }],
-                      },
-                    ]
-                  : [],
-              },
-            ],
-          },
-        }),
-      });
-      const provider = createProviderWithFakeAppServer(appServer);
-      vi.spyOn(provider, "isAvailable").mockResolvedValue(true);
-      const manager = new AgentManager({
-        clients: { codex: provider },
-        logger: createTestLogger(),
-      });
-      const config = createConfig({ cwd: process.cwd() });
-      const agent = await manager.resumeAgentFromPersistence(
-        { provider: "codex", sessionId: "saved-thread" },
-        config,
-      );
-      const stored = toStoredAgentRecord(agent);
-      await manager.closeAgent(agent.id);
-      // The production persistence projection omits empty objects, including cursors.
-      expect(stored.persistence?.metadata?.historyState).toEqual({ userTurns });
-
-      const reopenedServer = createFakeCodexAppServer();
-      const reopened = await createProviderWithFakeAppServer(reopenedServer).resumeSession(
-        stored.persistence!,
-        config,
-        undefined,
-        { purpose: "history", loadHistory: false, deferNativeResume: true },
-      );
-      try {
-        expect(reopened.id).toBe("saved-thread");
-        expect(reopened.hasOlderHistory?.()).toBe(false);
-        await expect(reopened.loadOlderHistory?.()).resolves.toEqual([]);
-        expect(reopened.describePersistence()?.metadata?.historyState).toEqual({
-          cursors: {},
-          userTurns,
-        });
-        appServer.assertNoErrors();
-        reopenedServer.assertNoErrors();
-      } finally {
-        await reopened.close();
-      }
-    },
-  );
-
-  test("continues Codex history at the saved older boundary after idle collection", async () => {
-    const dir = await mkdtemp(path.join(tmpdir(), "codex-idle-history-"));
-    const fixtureLogger = createTestLogger();
-    const storage = new AgentStorage(path.join(dir, "agents"), fixtureLogger);
-    const expected = Array.from({ length: 450 }, (_, index) => `message-${index}`);
-    const options = {
-      workspace: dir,
-      appServerHandlers: fakeCodexThreadHistory({
-        "saved-thread": {
-          historyMode: "paginated",
+  test("replays failed command exit codes and invocation errors from Codex history", async () => {
+    const session = createSession();
+    session.client = {
+      request: pagedHistoryRequest(async () => ({
+        thread: {
           turns: [
             {
-              id: "saved-turn",
-              items: expected.map((id) => codexUserItem(id, id)),
+              items: [
+                {
+                  type: "commandExecution",
+                  id: "history-exit",
+                  status: "failed",
+                  command: "rg missing existing.txt",
+                  exitCode: 1,
+                },
+                {
+                  type: "commandExecution",
+                  id: "history-invocation",
+                  status: "failed",
+                  command: "pwd",
+                  exitCode: -1,
+                },
+              ],
             },
           ],
         },
-      }),
+      })),
     };
-    const codex = createReopenableCodexAgent({}, storage, options);
-    const { manager, agentId } = codex;
-    const before = (
-      source: AgentManager,
-      page: Awaited<ReturnType<AgentManager["fetchTimelinePage"]>>,
-    ) =>
-      source.fetchTimelinePage(agentId, {
-        direction: "before",
-        cursor: { epoch: page.epoch, seq: page.startSeq! },
-        limit: 200,
-      });
-    try {
-      await manager.resumeAgentFromPersistence(codex.handle, codex.config, agentId, undefined, {
-        purpose: "history",
-      });
-      await manager.hydrateTimelineFromProvider(agentId);
-      const newest = await manager.fetchTimelinePage(agentId, { direction: "tail", limit: 200 });
-      expect(newest.rows[0]?.item).toMatchObject({ messageId: expected[250] });
-      const middle = await before(manager, newest);
-      expect(middle.rows[0]?.item).toMatchObject({ messageId: expected[50] });
-      expect(middle.hasOlder).toBe(true);
 
-      const [runtime] = manager.getRuntimeCleanupCandidates();
-      await expect(runtime.canStopRuntime?.()).resolves.toBe(true);
-      await expect(runtime.closeIfEligible(() => true)).resolves.toBe(true);
-      await ensureAgentLoaded(agentId, {
-        agentManager: manager,
-        agentStorage: new AgentStorage(path.join(dir, "agents"), fixtureLogger),
-        logger: fixtureLogger,
-        purpose: "history",
-      });
-
-      const oldest = await before(manager, middle);
-      expect(oldest.epoch).toBe(middle.epoch);
-      expect(oldest.rows[0]?.item).toMatchObject({ messageId: expected[0] });
-      expect(oldest.hasOlder).toBe(false);
-      expect(
-        manager
-          .getTimeline(agentId)
-          .flatMap((item) => (item.type === "user_message" ? [item.messageId] : [])),
-      ).toEqual(expected);
-
-      await manager.closeAgent(agentId);
-      await storage.flush();
-      const coldStorage = new AgentStorage(path.join(dir, "agents"), fixtureLogger);
-      const cold = createReopenableCodexAgent({}, coldStorage, options);
-      try {
-        await ensureAgentLoaded(agentId, {
-          agentManager: cold.manager,
-          agentStorage: coldStorage,
-          logger: fixtureLogger,
-          purpose: "history",
-        });
-        const coldTail = await cold.manager.fetchTimelinePage(agentId, {
-          direction: "tail",
-          limit: 200,
-        });
-        expect(coldTail.epoch).not.toBe(newest.epoch);
-        const coldMiddle = await before(cold.manager, coldTail);
-        const coldOldest = await before(cold.manager, coldMiddle);
-        expect(coldOldest.hasOlder).toBe(false);
-        expect(
-          cold.manager
-            .getTimeline(agentId)
-            .flatMap((item) => (item.type === "user_message" ? [item.messageId] : [])),
-        ).toEqual(expected);
-      } finally {
-        await cold.close();
-        await coldStorage.flush();
-      }
-    } finally {
-      await codex.close();
-      await storage.flush();
-      rmSync(dir, { recursive: true, force: true });
-    }
-  });
-
-  test("continues older pages and preserves rewind targets across a config-only reload", async () => {
-    const session = createSession();
-    castInternals<{ savedThreadId: string }>(session).savedThreadId = "test-thread";
-    const request = vi.fn(async (method: string, params: unknown) => {
-      const input = params as Record<string, unknown>;
-      if (method === "thread/read") return { thread: { historyMode: "paginated" } };
-      if (method === "thread/turns/list")
-        return { data: [{ id: "turn", status: "completed" }], nextCursor: null };
-      if (method !== "thread/items/list") return { data: [], nextCursor: null };
-      const offset = Number(input.cursor ?? 0);
-      const count = Math.min(Number(input.limit), 450 - offset);
-      const data = [];
-      for (let i = 0; i < count; i++)
-        data.push({
-          turnId: "turn",
-          item: {
-            type: "userMessage",
-            id: `user-${449 - offset - i}`,
-            content: [{ type: "text", text: `Message ${449 - offset - i}` }],
-          },
-        });
-      return { data, nextCursor: offset + count < 450 ? String(offset + count) : null };
-    });
-    session.client = { request };
     await asInternals(session).loadPersistedHistory(session.client);
-    expect(await session.loadOlderHistory?.()).toHaveLength(200);
-    const saved = session.describePersistence()!;
-    const reloaded = new CodexAppServerAgentSession(
-      createConfig(),
-      saved,
-      createTestLogger(),
-      async () => {
-        throw new Error("Unexpected native spawn");
+    const history: AgentTimelineItem[] = [];
+    for await (const event of session.streamHistory()) {
+      if (event.type === "timeline") history.push(event.item);
+    }
+
+    expect(history).toMatchObject([
+      {
+        callId: "history-exit",
+        status: "failed",
+        error: { message: "Command exited with code 1" },
+        detail: { type: "shell", exitCode: 1 },
       },
-      {},
-      false,
-      false,
-      false,
-      undefined,
-      "interactive",
-      false,
-    );
-    const internals = reloaded as unknown as CodexTestSession;
-    internals.connectionState = "connected";
-    internals.client = { request };
-    expect(reloaded.hasOlderHistory()).toBe(true);
-    expect(asInternals(internals).codexUserMessageTurns().resolve("user-50")).toMatchObject({
-      turnId: "turn",
-    });
-    const remaining = await reloaded.loadOlderHistory();
-    expect(remaining).toHaveLength(50);
-    expect(remaining[0].item).toMatchObject({ messageId: "user-0" });
-    expect(remaining.at(-1)?.item).toMatchObject({ messageId: "user-49" });
-    expect(reloaded.hasOlderHistory()).toBe(false);
-    const fresh = new CodexAppServerAgentSession(
-      createConfig(),
-      saved,
-      createTestLogger(),
-      async () => {
-        throw new Error("Unexpected native spawn");
-      },
-    );
-    expect(fresh.hasOlderHistory()).toBe(false);
+      { callId: "history-invocation", status: "failed", error: { message: "Tool call failed" } },
+    ]);
   });
 
   test("loads Codex persisted history from the app-server thread", async () => {
@@ -8340,38 +9778,463 @@ describe("Codex app-server provider", () => {
         }),
       };
       await asInternals(session).loadPersistedHistory(session.client);
-      const store = new InMemoryAgentTimelineStore();
-      store.initialize("a", { nextSeq: PAGED_HISTORY_ORIGIN });
+      const timeline = new AgentTimeline();
+      const scope = { agentId: "a" };
+      const entries: TimelineEntry[] = [];
       for await (const event of session.streamHistory()) {
         if (event.type === "timeline")
-          store.append("a", event.item, { timestamp: event.timestamp });
+          entries.push({ item: event.item, timestamp: event.timestamp });
       }
-      const cards = () =>
-        store.fetch("a", { limit: 0 }).rows.filter((row) => row.item.type === "tool_call");
-      const latestCard = cards()[0].item;
+      const initial = await timeline.importHistory(scope, entries, {
+        olderHistoryCursor: session.captureOlderHistoryCursor(),
+      });
+      const cards = async () =>
+        (await timeline.fetch(scope, { limit: 0 })).rows.filter(
+          (row) => row.item.type === "tool_call",
+        );
+      const latestCard = (await cards())[0].item;
       expect(latestCard).toMatchObject({ status: "canceled" });
       if (live) {
         session.subscribe((event) => {
-          if (event.type === "timeline") store.append("a", event.item);
+          if (event.type === "timeline") {
+            void timeline.append(scope, [{ item: event.item, turnId: event.turnId }]);
+          }
         });
         await asInternals(session).handleNotification("item/started", {
           threadId: "test-thread",
           turnId: "new-turn",
           item: { ...activity("interacted"), id: "new-activity" },
         });
-        expect(cards()).toHaveLength(1);
+        expect(await cards()).toHaveLength(1);
       }
-      const currentCard = cards()[0].item;
+      const currentCard = (await cards())[0].item;
       let pages = 1;
-      while (session.hasOlderHistory()) {
-        store.prepend("a", await session.loadOlderHistory());
+      let cursor = initial.head.olderHistoryCursor ?? null;
+      while (cursor) {
+        const page = await session.readOlderHistoryPage(cursor);
+        await timeline.prependHistory(scope, { epoch: initial.head.epoch, cursor }, page);
+        cursor = page.nextCursor;
         pages++;
-        expect(cards()).toHaveLength(1);
-        expect(cards()[0].item).toEqual(currentCard);
+        expect(await cards()).toHaveLength(1);
+        expect((await cards())[0].item).toEqual(
+          cursor ? currentCard : { ...currentCard, metadata: { codexChildSpawn: true } },
+        );
       }
       expect(pages).toBe(3);
     },
   );
+
+  test.each([
+    { subagentId: undefined, count: 201 },
+    { subagentId: "child-thread", count: 200 },
+  ])(
+    "resumes an owned $count-item Codex history across rollout migration ($subagentId)",
+    async ({ subagentId, count }) => {
+      const session = createSession();
+      const scope = { agentId: "a", subagentId };
+      const threadId = subagentId ?? "test-thread";
+      const recentItems = Array.from({ length: count }, (_, i) => ({
+        type: "agentMessage",
+        id: `recent-${i}`,
+        text: `Recent ${i}`,
+      }));
+      const oldestItems = Array.from({ length: 205 }, (_, i) => ({
+        type: "agentMessage",
+        id: `old-${i}`,
+        text: `Oldest ${i}`,
+      }));
+      const turns = [
+        {
+          id: "oldest",
+          status: "completed",
+          items: oldestItems,
+        },
+        {
+          id: "middle",
+          status: "completed",
+          items: [{ type: "agentMessage", id: "mid", text: "Middle" }],
+        },
+        { id: "recent", status: "completed", items: recentItems },
+      ];
+      let legacy = true;
+      const request = pagedHistoryRequest(async (method, params) => {
+        if (method !== "thread/read") return {};
+        return {
+          thread: {
+            historyMode: legacy ? "legacy" : "paginated",
+            turns:
+              (params as { threadId: string }).threadId === threadId
+                ? turns
+                : [
+                    {
+                      id: "parent",
+                      status: "completed",
+                      items: [
+                        {
+                          type: "subAgentActivity",
+                          id: "spawn",
+                          kind: "started",
+                          agentThreadId: subagentId,
+                          agentPath: "/root/child",
+                        },
+                      ],
+                    },
+                  ],
+          },
+        };
+      });
+      let oversized = true;
+      session.client = {
+        async request(method, params) {
+          const input = params as { threadId?: string; cursor?: string; itemsView?: string };
+          if (
+            oversized &&
+            method === "thread/turns/list" &&
+            input.threadId === threadId &&
+            input.itemsView === "full" &&
+            input.cursor === "2"
+          ) {
+            throw new CodexAppServerResponseTooLargeError(method, 16_000_000);
+          }
+          return request(method, params);
+        },
+      };
+      if (subagentId) await request("thread/read", { threadId: subagentId, includeTurns: false });
+      await asInternals(session).loadPersistedHistory(session.client);
+      const initial: TimelineEntry[] = [];
+      if (subagentId) {
+        initial.push(...((await session.getProviderSubagentHistory(subagentId)) ?? []));
+      } else {
+        for await (const event of session.streamHistory())
+          if (event.type === "timeline") initial.push({ item: event.item });
+      }
+      const cursor = session.captureOlderHistoryCursor(subagentId)!;
+      expect(cursor).toBeTruthy();
+      const timeline = new AgentTimeline();
+      const { head } = await timeline.importHistory(scope, initial, { olderHistoryCursor: cursor });
+      const position = { epoch: head.epoch, cursor };
+      const loadPage = async () =>
+        timeline.prependHistory(
+          scope,
+          position,
+          await session.readOlderHistoryPage(cursor, subagentId, new Map(), { ownedSource: true }),
+        );
+
+      await expect(loadPage()).rejects.toThrow("history is too large to load");
+      expect((await timeline.describe(scope))?.olderHistoryCursor).toBe(cursor);
+      expect((await timeline.fetch(scope, { limit: 0 })).rows).toHaveLength(200);
+
+      oversized = false;
+      legacy = false;
+      if (!subagentId) {
+        session.currentThreadId = session.savedThreadId = "forked-thread";
+        await expect(session.readOlderHistoryPage(cursor)).rejects.toThrow("different thread");
+      }
+      await loadPage();
+      const older = (await timeline.describe(scope))?.olderHistoryCursor;
+      expect(older).toBeTruthy();
+      await timeline.prependHistory(
+        scope,
+        { epoch: head.epoch, cursor: older! },
+        await session.readOlderHistoryPage(older!, subagentId, new Map(), { ownedSource: true }),
+      );
+      expect((await timeline.fetch(scope, { limit: 0 })).rows.map((row) => row.item)).toMatchObject(
+        [
+          ...oldestItems.map(({ text }) => ({ text })),
+          { text: "Middle" },
+          ...recentItems.map(({ text }) => ({ text })),
+        ],
+      );
+      expect((await timeline.describe(scope))?.olderHistoryCursor).toBeUndefined();
+    },
+  );
+
+  test("a partially read initial Codex history can be retried after rollout migration", async () => {
+    const session = createSession();
+    const turn = (id: string) => ({
+      id,
+      status: "completed",
+      items: [{ type: "userMessage", id, content: [{ type: "text", text: id }] }],
+    });
+    let legacy = true;
+    const request = pagedHistoryRequest(async () => ({
+      thread: { historyMode: legacy ? "legacy" : "paginated", turns: [turn("old"), turn("new")] },
+    }));
+    session.client = {
+      async request(method, params) {
+        const input = params as { cursor?: string; itemsView?: string };
+        if (legacy && method === "thread/turns/list" && input.cursor && input.itemsView === "full")
+          throw new CodexAppServerResponseTooLargeError(method, 16_000_000);
+        return request(method, params);
+      },
+    };
+    const load = () => asInternals(session).loadPersistedHistory(session.client);
+    await expect(load()).rejects.toThrow("codex migrate-rollouts --apply --thread");
+    const replayIds = async () => {
+      const ids: string[] = [];
+      for await (const event of session.streamHistory()) {
+        if (event.type === "timeline" && event.item.type === "user_message")
+          ids.push(event.item.messageId);
+      }
+      return ids;
+    };
+    expect(await replayIds()).toEqual([]);
+
+    legacy = false;
+    await load();
+    expect(await replayIds()).toEqual(["old", "new"]);
+  });
+
+  test.each([true, false])(
+    "an older Codex spawn holds live child output until the owned seed (failure=%s)",
+    async (fail) => {
+      const session = createSession();
+      const reply = (id: string, text = id) => ({ type: "agentMessage", id, text });
+      const turns = [
+        {
+          id: "spawn-turn",
+          status: "completed",
+          items: [
+            {
+              type: "subAgentActivity",
+              id: "spawn",
+              kind: "started",
+              agentThreadId: "late-child",
+              agentPath: "/root/child",
+            },
+          ],
+        },
+        {
+          id: "recent",
+          status: "completed",
+          items: Array.from({ length: 200 }, (_, index) => reply(`recent-${index}`)),
+        },
+      ];
+      const { promise: reading, resolve: reportRead } = Promise.withResolvers<void>();
+      const { promise: gated, resolve: finishRead } = Promise.withResolvers<void>();
+      let childAvailable = false;
+      const request = pagedHistoryRequest(async (method, params) => {
+        if (method !== "thread/read") return {};
+        return {
+          thread: {
+            turns:
+              (params as { threadId: string }).threadId === "test-thread"
+                ? turns
+                : [
+                    {
+                      id: "child-turn",
+                      status: "inProgress",
+                      items: [
+                        reply("child output"),
+                        reply("partial", "part"),
+                        reply("completion", "half"),
+                        reply("handoff"),
+                        ...(fail && childAvailable
+                          ? [reply("live delta", "start middle end")]
+                          : []),
+                      ],
+                    },
+                  ],
+          },
+        };
+      });
+      session.client = {
+        async request(method, params) {
+          if (
+            !childAvailable &&
+            method === "thread/items/list" &&
+            (params as { threadId: string }).threadId === "late-child"
+          ) {
+            reportRead();
+            await gated;
+            if (fail) throw new Error("temporary child read failure");
+          }
+          return request(method, params);
+        },
+      };
+      await asInternals(session).loadPersistedHistory(session.client);
+      const rootCursor = session.captureOlderHistoryCursor()!;
+      const events: AgentStreamEvent[] = [];
+      session.subscribe((event) => events.push(event));
+      const childItems = () =>
+        events.flatMap((event) =>
+          event.type === "provider_subagent" &&
+          event.event.type === "timeline" &&
+          event.event.id === "late-child"
+            ? [event.event.item]
+            : [],
+        );
+      const complete = (id: string, text = id) =>
+        asInternals(session).handleNotification("item/completed", {
+          threadId: "late-child",
+          turnId: "child-turn",
+          item: reply(id, text),
+        });
+      const delta = (itemId: string, text: string) =>
+        asInternals(session).handleNotification("item/agentMessage/delta", {
+          threadId: "late-child",
+          turnId: "child-turn",
+          itemId,
+          delta: text,
+        });
+      const pending = session.readOlderHistoryPage(rootCursor, undefined, new Map());
+      await reading;
+      if (fail) await delta("live delta", "middle");
+      else await complete("child output");
+      await asInternals(session).handleNotification("turn/completed", {
+        threadId: "test-thread",
+        turn: { id: "test-turn", status: "completed", items: [] },
+      });
+      expect(childItems()).toEqual([]);
+      finishRead();
+      let page = await pending;
+      if (!fail) {
+        page.releaseUncommittedChildSeeds!();
+        page = await session.readOlderHistoryPage(rootCursor, undefined, new Map());
+      }
+      const child = page.children?.[0];
+      expect(child?.descriptor.id).toBe("late-child");
+      expect(childItems()).toEqual([]);
+      if (fail) {
+        expect(child?.entries).toEqual([]);
+        expect(child?.olderHistoryCursor).toBeDefined();
+        childAvailable = true;
+        await expect(
+          session.readOlderHistoryPage(child!.olderHistoryCursor!, "late-child", new Map()),
+        ).resolves.toMatchObject({
+          entries: [
+            { item: { text: "child output" } },
+            { item: { text: "part" } },
+            { item: { text: "half" } },
+            { item: { text: "handoff" } },
+            { item: { text: "start middle end" } },
+          ],
+          nextCursor: null,
+        });
+      } else {
+        await delta("partial", "part");
+        await delta("partial", " view");
+        await delta("completion", "half done");
+        await complete("completion", "half done");
+        await complete("distinct-reply", "child output");
+        await delta("handoff", "handoff");
+      }
+      const timeline = new AgentTimeline();
+      const scope = { agentId: "a", subagentId: "late-child" };
+      await timeline.importHistory(scope, child!.entries, {
+        olderHistoryCursor: child!.olderHistoryCursor,
+      });
+      const writes: Promise<unknown>[] = [];
+      session.subscribe((event) => {
+        if (
+          event.type === "provider_subagent" &&
+          event.event.type === "timeline" &&
+          event.event.id === scope.subagentId
+        ) {
+          writes.push(
+            timeline.recordChildEntries(scope, [
+              {
+                item: event.event.item,
+                completeNativeReply: event.event.completeNativeReply,
+              },
+            ]),
+          );
+        }
+      });
+      await page.childHistoryCommitted!("late-child");
+      if (!fail) await complete("handoff");
+      await Promise.all(writes);
+      if (fail) {
+        const head = await timeline.describe(scope);
+        const cursor = head!.olderHistoryCursor!;
+        expect((await timeline.fetch(scope)).rows).toMatchObject([
+          { item: { messageId: "live delta", text: "middle" } },
+        ]);
+        const retry = await session.readOlderHistoryPage(cursor, "late-child", new Map());
+        expect(retry.reconcileChildReplies).toBe(true);
+        await timeline.prependHistory(scope, { epoch: head!.epoch, cursor }, retry);
+        await complete("live delta", "start middle end");
+        await Promise.all(writes);
+      }
+      expect((await timeline.fetch(scope, { limit: 0 })).rows.map((row) => row.item)).toMatchObject(
+        fail
+          ? [
+              { messageId: "child output", text: "child output" },
+              { messageId: "partial", text: "part" },
+              { messageId: "completion", text: "half" },
+              { messageId: "handoff", text: "handoff" },
+              { messageId: "live delta", text: "start middle end" },
+            ]
+          : [
+              { messageId: "child output", text: "child output" },
+              { messageId: "partial", text: "part" },
+              { messageId: "completion", text: "half" },
+              { messageId: "handoff", text: "handoff" },
+              { messageId: "partial", text: " view" },
+              { messageId: "completion", text: " done" },
+              { messageId: "distinct-reply", text: "child output" },
+            ],
+      );
+    },
+  );
+
+  test("Codex rewind evidence reads prompts without replaying child or session state", async () => {
+    const session = createSession();
+    const calls: string[] = [];
+    const items = [
+      { type: "userMessage", id: "older", content: [{ type: "text", text: "older" }] },
+      {
+        type: "subAgentActivity",
+        kind: "started",
+        id: "spawn",
+        agentThreadId: "missing-child",
+        agentPath: "/root/child",
+      },
+      ...Array.from({ length: 200 }, (_, index) => ({
+        type: "agentMessage",
+        id: `reply-${index}`,
+        text: "padding",
+      })),
+      { type: "userMessage", id: "recent", content: [{ type: "text", text: "recent" }] },
+    ];
+    const turns = items.map((item, index) => ({
+      id: `turn-${index}`,
+      status: "completed",
+      items: [item],
+    }));
+    const request = pagedHistoryRequest(async () => ({ thread: { turns } }));
+    const inventoryCursors: Array<string | null> = [];
+    const itemLimits: number[] = [];
+    session.client = {
+      async request(method, params) {
+        const page = params as { cursor?: string; itemsView?: string; limit?: number };
+        if (method === "thread/turns/list" && page.itemsView === "notLoaded")
+          inventoryCursors.push(page.cursor ?? null);
+        if (method === "thread/items/list" && page.limit !== undefined) itemLimits.push(page.limit);
+        if (
+          method === "thread/list" ||
+          (params as { threadId?: string }).threadId !== "test-thread"
+        )
+          calls.push(method);
+        return request(method, params);
+      },
+    };
+    const before = session.describePersistence();
+    const events: AgentStreamEvent[] = [];
+    session.subscribe((event) => events.push(event));
+    const ids: string[] = [];
+    await session.readHistoryPromptPages((page) => {
+      for (const prompt of page) {
+        if (prompt.type === "user_message") ids.push(prompt.messageId);
+      }
+    });
+    expect(ids).toEqual(["recent", "older"]);
+    expect(inventoryCursors).toEqual([null, "100", "200"]);
+    expect(itemLimits).toEqual([40, 40, 40, 40, 40, 40]);
+    expect(calls).toEqual([]);
+    expect(events).toEqual([]);
+    expect(session.describePersistence()).toEqual(before);
+  });
 
   test.each([undefined, "legacy", "interleaved"])(
     "restores a capacity error before continuation across %s history pages",
@@ -8434,14 +10297,23 @@ describe("Codex app-server provider", () => {
           },
         };
         await asInternals(session).loadPersistedHistory(session.client);
-        const store = new InMemoryAgentTimelineStore();
-        store.initialize("a", { nextSeq: PAGED_HISTORY_ORIGIN });
+        const timeline = new AgentTimeline();
+        const scope = { agentId: "a" };
+        const entries: TimelineEntry[] = [];
         for await (const event of session.streamHistory()) {
           if (event.type === "timeline")
-            store.append("a", event.item, { timestamp: event.timestamp });
+            entries.push({ item: event.item, timestamp: event.timestamp });
         }
-        while (session.hasOlderHistory()) store.prepend("a", await session.loadOlderHistory());
-        const rows = store.fetch("a", { limit: 0 }).rows;
+        const initial = await timeline.importHistory(scope, entries, {
+          olderHistoryCursor: session.captureOlderHistoryCursor(),
+        });
+        let cursor = initial.head.olderHistoryCursor ?? null;
+        while (cursor) {
+          const page = await session.readOlderHistoryPage(cursor);
+          await timeline.prependHistory(scope, { epoch: initial.head.epoch, cursor }, page);
+          cursor = page.nextCursor;
+        }
+        const rows = (await timeline.fetch(scope, { limit: 0 })).rows;
         const errors = rows.filter(
           (row) => row.item.type === "assistant_message" && row.item.text.includes(error),
         );
@@ -8458,45 +10330,38 @@ describe("Codex app-server provider", () => {
   );
 
   test("imports the native first prompt from metadata without paging back through history", async () => {
-    const session = createSession();
-    castInternals<{ savedThreadId: string }>(session).savedThreadId = "test-thread";
     const items = Array.from({ length: 401 }, (_, i) => ({
       type: "userMessage",
       id: `u${i}`,
       content: [{ type: "text", text: `Prompt ${i}` }],
     }));
-    const request = vi.fn(
-      pagedHistoryRequest(async (method, params) => {
-        if (method !== "thread/read") return {};
-        return {
-          thread: {
-            preview: "Original purpose",
-            turns:
-              (params as { threadId?: string }).threadId === "test-thread"
-                ? [
-                    {
-                      id: "saved",
-                      status: "completed",
-                      items,
-                    },
-                  ]
-                : [],
-          },
-        };
+    const appServer = createFakeCodexAppServer({
+      ...fakeCodexThreadHistory({
+        "test-thread": {
+          historyMode: "paginated",
+          turns: [{ id: "saved", status: "completed", items }],
+        },
       }),
-    );
-    session.client = { request };
-    await asInternals(session).loadPersistedHistory(session.client);
-    const provider = new CodexAppServerAgentClient(createTestLogger());
-    vi.spyOn(provider, "resumeSession").mockResolvedValue(session);
+      "thread/read": () => ({
+        thread: { id: "test-thread", preview: "Original purpose", historyMode: "paginated" },
+      }),
+    });
+    const provider = createProviderWithFakeAppServer(appServer);
     const config = createConfig();
     const imported = await provider.importSession(
       { providerHandleId: "test-thread", cwd: config.cwd },
       { config, storedConfig: config },
     );
-    expect(imported.timeline).toHaveLength(200);
-    expect(imported.config.title).toBe("Original purpose");
-    expect(request.mock.calls.filter(([method]) => method === "thread/items/list")).toHaveLength(5);
+    try {
+      expect(imported.timeline).toHaveLength(200);
+      expect(imported.config.title).toBe("Original purpose");
+      expect(
+        appServer.requests().filter(({ method }) => method === "thread/items/list"),
+      ).toHaveLength(5);
+      appServer.assertNoErrors();
+    } finally {
+      await imported.session.close();
+    }
   });
 
   test("coalesces persisted MultiAgentV2 activity for one child into one terminal card", async () => {
@@ -8703,6 +10568,7 @@ describe("Codex app-server provider", () => {
           thread: {
             turns: [
               {
+                id: "turn-with-timestamps",
                 startedAt: 1_778_832_941,
                 completedAt: 1_778_833_094,
                 items: [
@@ -8736,6 +10602,7 @@ describe("Codex app-server provider", () => {
       {
         type: "timeline",
         provider: "codex",
+        turnId: "turn-with-timestamps",
         timestamp: "2026-05-15T08:15:41.000Z",
         item: {
           type: "user_message",
@@ -8925,6 +10792,148 @@ describe("Codex app-server provider", () => {
         },
       },
     ]);
+  });
+
+  test("emits a Codex sleep item as a running tool call and settles it on completion", async () => {
+    const session = createSession();
+    const events: AgentStreamEvent[] = [];
+    session.subscribe((event) => events.push(event));
+    const item = { type: "sleep", id: "sleep-live", durationMs: 300_000 };
+
+    await asInternals(session).handleNotification("item/started", {
+      threadId: "test-thread",
+      item,
+    });
+    await asInternals(session).handleNotification("item/completed", {
+      threadId: "test-thread",
+      item,
+    });
+
+    const sleepCall = (status: "running" | "completed") => ({
+      type: "timeline",
+      provider: "codex",
+      turnId: "test-turn",
+      item: {
+        type: "tool_call",
+        callId: "sleep-live",
+        name: "sleep",
+        status,
+        error: null,
+        detail: {
+          type: "plain_text",
+          label: "5m",
+          text: status === "running" ? "Sleeping for 5m" : "Slept for 5m",
+        },
+      },
+    });
+    expect(events).toEqual([sleepCall("running"), sleepCall("completed")]);
+  });
+
+  test.each(["legacy", "paginated"])(
+    "replays %s Codex sleep items, leaving an unfinished sleep running",
+    async (historyMode) => {
+      const session = createSession();
+      const sleepDone = { type: "sleep", id: "sleep-done", durationMs: 90_000 };
+      const sleepWoke = { type: "sleep", id: "sleep-woke", durationMs: 60_000 };
+      const afterSleep = { type: "agentMessage", id: "after-sleep", text: "Back." };
+      const sleepActive = { type: "sleep", id: "sleep-active", durationMs: 3_600_000 };
+      const completedAt = 1_780_000_000;
+      const turns = [
+        { id: "turn-done", status: "completed", items: [sleepDone] },
+        { id: "turn-active", completedAt: null, items: [sleepWoke, afterSleep, sleepActive] },
+      ];
+      const request = pagedHistoryRequest(async (method) =>
+        method === "thread/read" ? { thread: { historyMode, turns } } : {},
+      );
+      session.client = {
+        request: async (method, params) => {
+          if (method !== "thread/items/list") return request(method, params);
+          expect(historyMode).toBe("paginated");
+          return {
+            data: [
+              { turnId: "turn-active", item: sleepActive, completedAtMs: null },
+              { turnId: "turn-active", item: afterSleep, completedAtMs: completedAt * 1000 },
+              { turnId: "turn-active", item: sleepWoke, completedAtMs: completedAt * 1000 },
+              { turnId: "turn-done", item: sleepDone },
+            ],
+            nextCursor: null,
+          };
+        },
+      };
+      await asInternals(session).loadPersistedHistory(session.client);
+
+      const history = await Array.fromAsync(session.streamHistory());
+
+      expect(
+        history.flatMap((event) =>
+          event.type === "timeline" && event.item.type === "tool_call"
+            ? [[event.item.callId, event.item.status, event.item.detail]]
+            : [],
+        ),
+      ).toEqual([
+        [
+          "sleep-done",
+          "completed",
+          { type: "plain_text", label: "1m 30s", text: "Slept for 1m 30s" },
+        ],
+        ["sleep-woke", "completed", { type: "plain_text", label: "1m", text: "Slept for 1m" }],
+        ["sleep-active", "running", { type: "plain_text", label: "1h", text: "Sleeping for 1h" }],
+      ]);
+    },
+  );
+
+  test("reconciliation consumes a freshly loaded empty Codex window without rereading it", async () => {
+    const appServer = createFakeCodexAppServer(
+      fakeCodexThreadHistory({
+        "empty-window": {
+          historyMode: "paginated",
+          turns: [
+            { id: "turn", status: "completed", items: [{ type: "unmappedItem", id: "hidden" }] },
+          ],
+        },
+      }),
+    );
+    const provider = createProviderWithFakeAppServer(appServer);
+    const session = await provider.resumeSession(
+      { provider: "codex", sessionId: "empty-window" },
+      createConfig(),
+      undefined,
+      { loadHistory: true },
+    );
+    const reads = () => appServer.requests().filter(({ method }) => method === "thread/items/list");
+    try {
+      expect(reads()).toHaveLength(1);
+      await expect(Array.fromAsync(session.streamHistoryForReconciliation!())).resolves.toEqual([]);
+      expect(reads()).toHaveLength(1);
+      await expect(Array.fromAsync(session.streamHistoryForReconciliation!())).resolves.toEqual([]);
+      expect(reads()).toHaveLength(2);
+      appServer.assertNoErrors();
+    } finally {
+      await session.close();
+    }
+  });
+
+  test.each([
+    [{ durationMs: 30_000 }, { label: "30s", text: "Slept for 30s" }],
+    [{ durationMs: 900 }, { label: "<1s", text: "Slept for <1s" }],
+    [{ durationMs: 3_599_000 }, { label: "59m 59s", text: "Slept for 59m 59s" }],
+    [{ durationMs: 9_000_000 }, { label: "2h 30m", text: "Slept for 2h 30m" }],
+    [{ durationMs: 7_200_000 }, { label: "2h", text: "Slept for 2h" }],
+    [{ durationMs: 0 }, { text: "Slept" }],
+    [{}, { text: "Slept" }],
+  ])("describes a Codex sleep item %j as %j", async (fields, expected) => {
+    const timelineItem = await threadItemToTimeline({ type: "sleep", id: "sleep-1", ...fields });
+
+    expect(timelineItem).toMatchObject({
+      type: "tool_call",
+      callId: "sleep-1",
+      name: "sleep",
+      status: "completed",
+    });
+    expect(timelineItem?.type === "tool_call" && timelineItem.detail).toEqual({
+      type: "plain_text",
+      ...expected,
+    });
   });
 
   test("completes a pending Codex compaction when its turn ends", async () => {
@@ -9899,6 +11908,7 @@ describe("Codex app-server provider", () => {
         turnId: "test-turn",
         item: {
           type: "assistant_message",
+          messageId: "tool-image:image-view-1:0",
           text: "\n\n![Image](file:///tmp/paseo%20image.png)\n\n",
         },
       },
@@ -9931,12 +11941,67 @@ describe("Codex app-server provider", () => {
           turnId: "test-turn",
           item: {
             type: "assistant_message",
+            messageId: `tool-image:image-generation-${_fieldName}:0`,
             text: `\n\n![Image](${expectedPath})\n\n`,
           },
         },
       ]);
     },
   );
+
+  // Executing many distinct regexes first makes V8 switch them to the native path that
+  // overflows its stack on multi-megabyte input, which is how #12716 failed in the daemon.
+  function warmUpDistinctRegexps(): void {
+    for (let i = 0; i < 16_000; i += 1) {
+      const pattern = new RegExp(`^${i}[A-Za-z0-9+/]+={0,2}$`);
+      pattern.test("abc");
+      pattern.test("abc");
+    }
+  }
+
+  test("replays a saved imageGeneration with a large raw base64 result", async () => {
+    warmUpDistinctRegexps();
+    const session = createSession();
+    const item = {
+      type: "imageGeneration",
+      id: "saved-image",
+      status: "completed",
+      savedPath: "/tmp/generated.png",
+      result: "A".repeat(4_200_200),
+    };
+    session.client = {
+      request: pagedHistoryRequest(async () => ({ thread: { turns: [{ items: [item] }] } })),
+    };
+    await asInternals(session).loadPersistedHistory(session.client);
+
+    await expect(Array.fromAsync(session.streamHistory())).resolves.toMatchObject([
+      {
+        type: "timeline",
+        item: {
+          type: "assistant_message",
+          text: "\n\n![Image](file:///tmp/generated.png)\n\n",
+        },
+      },
+    ]);
+  });
+
+  test("materializes a large raw base64 imageGeneration without a saved path", async () => {
+    warmUpDistinctRegexps();
+    const bytes = Buffer.alloc(3 * 1024 * 1024 + 1, 0xfb);
+    const item = await threadItemToTimeline({
+      type: "imageGeneration",
+      id: "inline-image",
+      status: "completed",
+      result: bytes.toString("base64"),
+    });
+    if (item?.type !== "assistant_message") throw new Error("Expected a rendered image");
+    const source = markdownImageSource(item.text);
+    try {
+      expect(readFileSync(source).equals(bytes)).toBe(true);
+    } finally {
+      rmSync(source, { force: true });
+    }
+  });
 
   test("materializes imageGeneration base64 results before rendering markdown", async () => {
     const session = createSession();
@@ -10045,6 +12110,7 @@ describe("Codex app-server provider", () => {
             type: "tool_call",
             callId: "mcp-browser-screenshot",
             name: "paseo.browser_screenshot",
+            mcp: { server: "paseo", tool: "browser_screenshot" },
             status: "completed",
             error: null,
             detail: {
@@ -11130,7 +13196,10 @@ describe("Codex interactive resume startup", () => {
             event.item.text.includes("Working on the goal"),
         ),
       ).toBe(true);
-      await session.interrupt();
+      const interrupted = session.interrupt();
+      await appServer.waitForRequest("turn/interrupt");
+      appServer.completeTurn({ threadId: "saved-thread", status: "interrupted" });
+      await interrupted;
       expect(
         appServer.requests().find((request) => request.method === "turn/interrupt"),
       ).toMatchObject({ params: { threadId: "saved-thread", turnId: "autonomous-turn" } });
@@ -11312,6 +13381,112 @@ test("Codex runtime safety queries live terminals and retains unsupported app se
   }
 });
 
+test("lets idle cleanup release a Codex session after the app-server exits", async () => {
+  const appServer = createFakeCodexAppServer();
+  const session = new CodexAppServerAgentSession(
+    createConfig(),
+    null,
+    createTestLogger(),
+    async () => appServer.child,
+  );
+  try {
+    await session.startTurn("hello");
+    await appServer.waitForTurnStart();
+    appServer.completeTurn();
+    await expect.poll(() => session.canStopRuntime()).toBe(true);
+
+    appServer.disconnect();
+    await expect(session.canStopRuntime()).resolves.toBe(true);
+    appServer.assertNoErrors();
+  } finally {
+    await session.close();
+  }
+});
+
+test("retains a disconnected Codex session while it reconnects", async () => {
+  const initialize = deferred<{ userAgent: string }>();
+  const first = createFakeCodexAppServer();
+  const replacement = createFakeCodexAppServer({ initialize: () => initialize.promise });
+  let child = first.child;
+  const session = new CodexAppServerAgentSession(
+    createConfig(),
+    null,
+    createTestLogger(),
+    async () => child,
+  );
+  let reconnect: Promise<void> | undefined;
+  try {
+    await session.startTurn("hello");
+    await first.waitForTurnStart();
+    first.completeTurn();
+    await expect.poll(() => session.canStopRuntime()).toBe(true);
+    first.disconnect();
+    child = replacement.child;
+
+    reconnect = session.connect();
+    await replacement.waitForRequest("initialize");
+    await expect(session.canStopRuntime()).resolves.toBe(false);
+    initialize.resolve({ userAgent: "codex/0.150.0" });
+    await reconnect;
+    await expect(session.canStopRuntime()).resolves.toBe(true);
+    first.assertNoErrors();
+    replacement.assertNoErrors();
+  } finally {
+    initialize.resolve({ userAgent: "codex/0.150.0" });
+    await reconnect?.catch(() => undefined);
+    await session.close();
+  }
+});
+
+test("projects a Codex shell completion after the reply onto its original row", async () => {
+  const appServer = createFakeCodexAppServer();
+  const session = new CodexAppServerAgentSession(
+    createConfig(),
+    null,
+    createTestLogger(),
+    async () => appServer.child,
+  );
+  const events: Extract<AgentStreamEvent, { type: "timeline" }>[] = [];
+  session.subscribe((event) => {
+    if (event.type === "timeline") events.push(event);
+  });
+
+  try {
+    await session.startTurn("Start the command and reply without waiting");
+    await appServer.waitForTurnStart();
+    const threadId = "thread-1";
+    const callId = "background-command";
+    const command = "sleep 40; echo DONE-AFTER-REPLY";
+    const started = waitForTimelineToolCall(session, callId);
+    appServer.startsLegacyCommand({ threadId, callId, command });
+    await expect(started).resolves.toMatchObject({ item: { status: "running" } });
+
+    appServer.says({ threadId, itemId: "reply", text: "Sleep started." });
+    const replied = waitForNextEvent(session, "turn_completed");
+    appServer.completeTurn();
+    await replied;
+
+    const finished = waitForTimelineToolCall(session, callId);
+    appServer.completesSilentLegacyCommand({ threadId, callId, command, cwd: "/workspace" });
+    await expect(finished).resolves.toMatchObject({ item: { status: "completed" } });
+
+    const rows = projectTimelineRows({
+      mode: "projected",
+      rows: events.map((event, index) => ({
+        seq: index + 1,
+        timestamp: "2026-01-01T00:00:00Z",
+        turnId: event.turnId,
+        item: event.item,
+      })),
+    });
+    expect(rows.filter(({ item }) => item.type === "tool_call")).toMatchObject([
+      { item: { callId, status: "completed", detail: { exitCode: 0 } } },
+    ]);
+  } finally {
+    await session.close();
+  }
+});
+
 test("publishes a materialized image before dispatching the following turn completion", async () => {
   const appServer = createFakeCodexAppServer();
   const session = new CodexAppServerAgentSession(
@@ -11456,5 +13631,413 @@ describe("legacy empty additions", () => {
       "diff --git a/empty.txt b/empty.txt\n--- /dev/null\n+++ b/empty.txt",
     );
     expect(item.detail.unifiedDiff).toContain("diff --git a/second.txt b/second.txt");
+  });
+});
+
+describe("Codex interrupt recovery", () => {
+  function countMethodRequests(server: FakeCodexAppServer, method: string): number {
+    return server.requests().filter((request) => request.method === method).length;
+  }
+
+  function setup(first = createFakeCodexAppServer()) {
+    const replacement = createFakeCodexAppServer();
+    const servers = [first, replacement];
+    let spawnCount = 0;
+    const session = new CodexAppServerAgentSession(
+      createConfig({ cwd: "/workspace/project" }),
+      null,
+      createTestLogger(),
+      async () => {
+        const server = servers.shift();
+        if (!server) throw new Error("Unexpected Codex app-server spawn");
+        spawnCount += 1;
+        return server.child;
+      },
+    );
+    const events: AgentStreamEvent[] = [];
+    session.subscribe((event) => events.push(event));
+    const exitSignals: NodeJS.Signals[] = [];
+    first.child.on("exit", (_code, signal: NodeJS.Signals) => {
+      if (signal) exitSignals.push(signal);
+      first.child.signalCode = signal;
+    });
+    const originalKill = first.child.kill;
+
+    return {
+      first,
+      session,
+      replacement,
+      exitSignals,
+      spawnCount: () => spawnCount,
+      canceled: () => events.filter((event) => event.type === "turn_canceled"),
+      async startIdentifiedTurn(turnId = "native-A") {
+        await session.startTurn("work");
+        const started = waitForNextEvent(session, "turn_started");
+        first.startsTurn({ threadId: "thread-1", turnId });
+        await started;
+      },
+      ignoreSigterm() {
+        first.child.kill = ((signal?: NodeJS.Signals | number) => {
+          if (signal === "SIGTERM") {
+            exitSignals.push("SIGTERM");
+            return true;
+          }
+          return originalKill.call(first.child, signal);
+        }) as typeof first.child.kill;
+      },
+      refuseExit() {
+        first.child.kill = () => true;
+      },
+      close() {
+        first.child.kill = originalKill;
+        return session.close();
+      },
+    };
+  }
+
+  test("waits cleanly for a 5-second healthy interrupt without killing app-server", async ({
+    onTestFinished,
+  }) => {
+    const harness = setup();
+    onTestFinished(harness.close);
+    await harness.startIdentifiedTurn();
+
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+    try {
+      let settled = false;
+      const interruptPromise = harness.session.interrupt().finally(() => {
+        settled = true;
+      });
+      await vi.advanceTimersByTimeAsync(2_000);
+      expect(settled).toBe(false);
+      expect(harness.exitSignals).toEqual([]);
+
+      await vi.advanceTimersByTimeAsync(3_000);
+      expect(settled).toBe(false);
+      expect(harness.exitSignals).toEqual([]);
+
+      harness.first.completeTurn({ status: "interrupted" });
+      await expect(interruptPromise).resolves.toBeUndefined();
+      expect(harness.exitSignals).toEqual([]);
+      expect(harness.canceled()).toHaveLength(1);
+    } finally {
+      vi.useRealTimers();
+    }
+
+    // Follow-up turn stays on the exact same app-server process.
+    await harness.session.startTurn("follow-up");
+    expect(harness.spawnCount()).toBe(1);
+    expect(
+      harness.first.requests().filter((request) => request.method === "turn/start"),
+    ).toHaveLength(2);
+    harness.first.assertNoErrors();
+  });
+
+  function createFakeCodexManagerClient(spawn: () => ChildProcessWithoutNullStreams): AgentClient {
+    const provider = new CodexAppServerAgentClient(createTestLogger(), undefined, {
+      appServerProcess: createFakeCodexAppServerProcess(spawn),
+    });
+    const internals = castInternals<{
+      goalsEnabledPromise: Promise<boolean> | null;
+      autoReviewEnabledPromise: Promise<boolean> | null;
+    }>(provider);
+    internals.goalsEnabledPromise = Promise.resolve(false);
+    internals.autoReviewEnabledPromise = Promise.resolve(false);
+
+    return {
+      provider: "codex",
+      capabilities: provider.capabilities,
+      isAvailable: async () => true,
+      fetchCatalog: async () => ({ models: [], modes: [] }),
+      createSession: (...args) => provider.createSession(...args),
+      resumeSession: (...args) => provider.resumeSession(...args),
+    };
+  }
+
+  test("keeps AgentManager Stop in flight through a 5-second healthy abort without refused error", async () => {
+    const appServer = createFakeCodexAppServer();
+    const exitSignals: NodeJS.Signals[] = [];
+    appServer.child.on("exit", (_code, signal: NodeJS.Signals) => {
+      if (signal) exitSignals.push(signal);
+    });
+    let spawnCount = 0;
+    const provider = createFakeCodexManagerClient(() => {
+      spawnCount += 1;
+      return appServer.child;
+    });
+    const manager = new AgentManager({
+      clients: { codex: provider },
+      logger: createTestLogger(),
+    });
+
+    const agent = await manager.createAgent(
+      { provider: "codex", cwd: process.cwd(), modeId: "auto", model: "gpt-5.4" },
+      undefined,
+      { workspaceId: undefined },
+    );
+
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+    try {
+      const runPromise = manager.runAgent(agent.id, "slow abort work");
+      await vi.waitFor(() => expect(countMethodRequests(appServer, "turn/start")).toBe(1));
+      appServer.startsTurn({ threadId: "thread-1", turnId: "slow-native-turn" });
+      await manager.waitForAgentRunStart(agent.id);
+
+      let cancelResult: unknown = null;
+      const cancelPromise = manager.cancelAgentRun(agent.id).then((result) => {
+        cancelResult = result;
+        return result;
+      });
+      await vi.waitFor(() => expect(countMethodRequests(appServer, "turn/interrupt")).toBe(1));
+
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(cancelResult).toBeNull();
+      expect(exitSignals).toEqual([]);
+      expect(manager.getAgent(agent.id)?.lifecycle).toBe("running");
+
+      appServer.completeTurn({ status: "interrupted" });
+      await expect(cancelPromise).resolves.toEqual({ status: "settled" });
+      await expect(runPromise).resolves.toMatchObject({ canceled: true });
+      expect(exitSignals).toEqual([]);
+      expect(manager.getAgent(agent.id)?.lifecycle).toBe("idle");
+      expect(spawnCount).toBe(1);
+    } finally {
+      vi.useRealTimers();
+      await manager.closeAgent(agent.id);
+    }
+  });
+
+  test("retries turn/interrupt once on active turn id mismatch without killing", async ({
+    onTestFinished,
+  }) => {
+    let attempts = 0;
+    const appServer = createFakeCodexAppServer({
+      "turn/interrupt": (params) => {
+        attempts += 1;
+        const turnId = (params as { turnId?: string }).turnId;
+        if (attempts === 1) {
+          return {
+            __jsonRpcError: {
+              code: -32600,
+              message: `expected active turn id ${turnId} but found native-B`,
+            },
+          };
+        }
+        return {};
+      },
+    });
+    const harness = setup(appServer);
+    onTestFinished(harness.close);
+    await harness.startIdentifiedTurn("native-A");
+
+    const interruptPromise = harness.session.interrupt();
+    await vi.waitFor(() => expect(countMethodRequests(harness.first, "turn/interrupt")).toBe(2));
+    harness.first.completeTurn({ status: "interrupted" });
+    await expect(interruptPromise).resolves.toBeUndefined();
+    expect(harness.exitSignals).toEqual([]);
+    expect(
+      harness.first
+        .requests()
+        .filter((request) => request.method === "turn/interrupt")
+        .map((request) => (request.params as { turnId: string }).turnId),
+    ).toEqual(["native-A", "native-B"]);
+    harness.first.assertNoErrors();
+  });
+
+  test("fast double-tap Stop at 100ms on a healthy 1-second abort joins first Stop without killing app-server", async () => {
+    const appServer = createFakeCodexAppServer();
+    const exitSignals: NodeJS.Signals[] = [];
+    appServer.child.on("exit", (_code, signal: NodeJS.Signals) => {
+      if (signal) exitSignals.push(signal);
+    });
+    let spawnCount = 0;
+    const provider = createFakeCodexManagerClient(() => {
+      spawnCount += 1;
+      return appServer.child;
+    });
+    const manager = new AgentManager({
+      clients: { codex: provider },
+      logger: createTestLogger(),
+    });
+    const agent = await manager.createAgent(
+      { provider: "codex", cwd: process.cwd(), modeId: "auto", model: "gpt-5.4" },
+      undefined,
+      { workspaceId: undefined },
+    );
+
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+    try {
+      const firstRun = manager.runAgent(agent.id, "healthy 1s abort work");
+      await vi.waitFor(() => expect(countMethodRequests(appServer, "turn/start")).toBe(1));
+      appServer.startsTurn({ threadId: "thread-1", turnId: "fast-stop-turn" });
+      await manager.waitForAgentRunStart(agent.id);
+
+      const firstStop = manager.cancelAgentRun(agent.id);
+      await vi.waitFor(() => expect(countMethodRequests(appServer, "turn/interrupt")).toBe(1));
+
+      await vi.advanceTimersByTimeAsync(100);
+      const secondStop = manager.cancelAgentRun(agent.id);
+      expect(exitSignals).toEqual([]);
+      expect(spawnCount).toBe(1);
+
+      await vi.advanceTimersByTimeAsync(900);
+      appServer.completeTurn({ status: "interrupted" });
+      await expect(firstStop).resolves.toEqual({ status: "settled" });
+      await expect(secondStop).resolves.toEqual({ status: "settled" });
+      await expect(firstRun).resolves.toMatchObject({ canceled: true });
+      expect(exitSignals).toEqual([]);
+      expect(spawnCount).toBe(1);
+      expect(manager.getAgent(agent.id)?.lifecycle).toBe("idle");
+
+      const followUp = manager.runAgent(agent.id, "follow-up on same process");
+      await vi.waitFor(() => expect(countMethodRequests(appServer, "turn/start")).toBe(2));
+      appServer.startsTurn({ threadId: "thread-1", turnId: "follow-up-turn" });
+      appServer.completeTurn();
+      await expect(followUp).resolves.toMatchObject({ canceled: false });
+      expect(spawnCount).toBe(1);
+      expect(exitSignals).toEqual([]);
+    } finally {
+      vi.useRealTimers();
+      await manager.closeAgent(agent.id);
+    }
+  });
+
+  test("second Stop terminates hung app-server with SIGTERM then SIGKILL and resumes in fresh process", async () => {
+    const first = createFakeCodexAppServer();
+    const replacement = createFakeCodexAppServer();
+    const children = [first.child, replacement.child];
+    const exitSignals: NodeJS.Signals[] = [];
+    const originalKill = first.child.kill;
+    first.child.kill = ((signal?: NodeJS.Signals | number) => {
+      if (signal === "SIGTERM") {
+        exitSignals.push("SIGTERM");
+        return true;
+      }
+      if (signal) exitSignals.push(signal);
+      return originalKill.call(first.child, signal);
+    }) as typeof first.child.kill;
+
+    const provider = createFakeCodexManagerClient(() => {
+      const child = children.shift();
+      if (!child) throw new Error("Unexpected Codex app-server spawn");
+      return child;
+    });
+    const manager = new AgentManager({
+      clients: { codex: provider },
+      logger: createTestLogger(),
+    });
+    const agent = await manager.createAgent(
+      { provider: "codex", cwd: process.cwd(), modeId: "auto", model: "gpt-5.4" },
+      undefined,
+      { workspaceId: undefined },
+    );
+
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+    try {
+      const firstRun = manager.runAgent(agent.id, "hung work");
+      await vi.waitFor(() => expect(countMethodRequests(first, "turn/start")).toBe(1));
+      first.startsTurn({ threadId: "thread-1", turnId: "hung-turn" });
+      await manager.waitForAgentRunStart(agent.id);
+
+      const firstStop = manager.cancelAgentRun(agent.id);
+      await vi.waitFor(() => expect(countMethodRequests(first, "turn/interrupt")).toBe(1));
+      await vi.advanceTimersByTimeAsync(2_500);
+      expect(exitSignals).toEqual([]);
+
+      // Second Stop escalates to SIGTERM -> SIGKILL.
+      const secondStop = manager.cancelAgentRun(agent.id);
+      await vi.advanceTimersByTimeAsync(2_100);
+      await expect(firstStop).resolves.toEqual({ status: "settled" });
+      await expect(secondStop).resolves.toEqual({ status: "settled" });
+      await expect(firstRun).resolves.toMatchObject({ canceled: true });
+      expect(exitSignals).toEqual(["SIGTERM", "SIGKILL"]);
+      expect(manager.getAgent(agent.id)?.lifecycle).toBe("idle");
+
+      // Follow-up prompt resumes the saved thread in the replacement app-server.
+      const nextRun = manager.runAgent(agent.id, "later prompt");
+      await vi.waitFor(() => expect(countMethodRequests(replacement, "turn/start")).toBe(1));
+      expect(replacement.requests()).toContainEqual(
+        expect.objectContaining({
+          method: "thread/resume",
+          params: expect.objectContaining({ threadId: "thread-1" }),
+        }),
+      );
+      replacement.startsTurn({ threadId: "thread-1", turnId: "resumed-turn" });
+      replacement.completeTurn();
+      await expect(nextRun).resolves.toMatchObject({ canceled: false });
+    } finally {
+      vi.useRealTimers();
+      first.child.kill = originalKill;
+      await manager.closeAgent(agent.id);
+    }
+  });
+
+  test("second Stop stops cleanly on SIGTERM without SIGKILL when process honors SIGTERM", async ({
+    onTestFinished,
+  }) => {
+    const harness = setup();
+    onTestFinished(harness.close);
+    await harness.startIdentifiedTurn();
+
+    const firstStop = harness.session.interrupt();
+    await harness.first.waitForRequest("turn/interrupt");
+    await expect(harness.session.forceInterrupt()).resolves.toBeUndefined();
+    await expect(firstStop).resolves.toBeUndefined();
+    expect(harness.exitSignals).toEqual(["SIGTERM"]);
+    expect(harness.canceled()).toHaveLength(1);
+    expect(harness.canceled()[0]).toMatchObject({ turnId: expect.any(String) });
+  });
+
+  test("rejects and keeps the foreground slot when exit is unconfirmed on second Stop", async ({
+    onTestFinished,
+  }) => {
+    const harness = setup();
+    onTestFinished(harness.close);
+    await harness.startIdentifiedTurn();
+    harness.refuseExit();
+
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+    try {
+      const firstStop = harness.session.interrupt();
+      void firstStop.catch(() => undefined);
+      await vi.waitFor(() => expect(countMethodRequests(harness.first, "turn/interrupt")).toBe(1));
+      const forceStop = harness.session.forceInterrupt().then(
+        () => "resolved",
+        (error: unknown) => (error instanceof Error ? error.message : String(error)),
+      );
+      await vi.advanceTimersByTimeAsync(4_000);
+      await expect(forceStop).resolves.toMatch(/did not report exit/);
+    } finally {
+      vi.useRealTimers();
+    }
+
+    expect(harness.exitSignals).toEqual([]);
+    expect(harness.canceled()).toEqual([]);
+    await expect(harness.session.startTurn("later prompt")).rejects.toThrow(
+      "A foreground turn is already active",
+    );
+  });
+
+  test("settles interrupt and clears slot if app-server dies unexpectedly during first Stop", async ({
+    onTestFinished,
+  }) => {
+    const harness = setup();
+    onTestFinished(harness.close);
+    await harness.startIdentifiedTurn();
+
+    const firstStop = harness.session.interrupt();
+    await harness.first.waitForRequest("turn/interrupt");
+    harness.first.disconnect();
+
+    await expect(firstStop).resolves.toBeUndefined();
+    expect(harness.canceled()).toHaveLength(1);
+
+    await harness.session.startTurn("resumed prompt");
+    expect(harness.replacement.requests()).toContainEqual(
+      expect.objectContaining({
+        method: "thread/resume",
+        params: expect.objectContaining({ threadId: "thread-1" }),
+      }),
+    );
   });
 });

@@ -67,7 +67,7 @@ async function closeRecoveryFixture(
     await Promise.all([
       removeRecoveryDirectory(removableCwd, "agent working directory"),
       removeRecoveryDirectory(paseoHomeRoot, "daemon home"),
-      removeRecoveryDirectory(daemon.staticDir, "static directory"),
+      removeRecoveryDirectory(daemon.workDir, "daemon working directory"),
     ]);
   }
 }

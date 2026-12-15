@@ -7,7 +7,7 @@ import {
   waitForTimelineToolCall,
 } from "./codex/test-utils/fake-app-server.js";
 import { createTestLogger } from "../../../test-utils/test-logger.js";
-import type { AgentStreamEvent } from "../agent-sdk-types.js";
+import { RewindNotAppliedError, type AgentStreamEvent } from "../agent-sdk-types.js";
 import { AgentManager } from "../agent-manager.js";
 
 const questionItem = {
@@ -75,12 +75,13 @@ async function setup(metadata?: Record<string, unknown>, rejectSteer = false) {
 
 const answer = { behavior: "allow" as const, updatedInput: { answers: { "Question 1": "Green" } } };
 
-async function setupRewind(fail = false) {
+async function setupRewind(fail = false, failRefresh = false, goalQuestion = true) {
   const records = [
     { item: { ...questionItem, id: "earlier-pending" } },
     { item: { ...questionItem, id: "earlier-answered" }, resolution: ["Blue"] },
     { item: { ...questionItem, id: "removed-pending" } },
     { item: { ...questionItem, id: "removed-answered" }, resolution: ["Green"] },
+    ...(goalQuestion ? [{ item: { ...questionItem, id: "autonomous-pending" } }] : []),
   ];
   function userMessage(id: string) {
     return { type: "userMessage", id, content: [{ type: "text", text: id }] };
@@ -92,21 +93,24 @@ async function setupRewind(fail = false) {
     },
     {
       id: "removed-turn",
-      items: [userMessage("rewind-here"), ...records.slice(2).map((r) => r.item)],
+      items: [userMessage("rewind-here"), ...records.slice(2, 4).map((r) => r.item)],
     },
+    { id: "goal-turn", items: goalQuestion ? [records[4]!.item] : [] },
   ];
   const appServer = createFakeCodexAppServer({
     "thread/read": (params) => {
       const { threadId } = params as { threadId: string };
+      if (failRefresh && threadId !== "thread-1") {
+        return { __jsonRpcError: { code: -32000, message: "History unavailable after rewind" } };
+      }
       return {
         thread: { id: threadId, turns: threadId === "thread-1" ? turns : turns.slice(0, 1) },
       };
     },
-    ...(fail
-      ? {
-          "thread/rollback": () => ({ __jsonRpcError: { code: -32000, message: "Rewind failed" } }),
-        }
-      : {}),
+    "thread/rollback": () =>
+      fail
+        ? { __jsonRpcError: { code: -32000, message: "Rewind failed" } }
+        : { thread: { id: "forked-thread", turns: turns.slice(0, 1) } },
   });
   const session = new CodexAppServerAgentSession(
     { provider: "codex", cwd: tmpdir(), model: "gpt-5.4", modeId: "full-access" },
@@ -117,66 +121,86 @@ async function setupRewind(fail = false) {
   const events: AgentStreamEvent[] = [];
   session.subscribe((event) => events.push(event));
   await session.connect();
-  return { session, events, records };
+  return { session, events, records, appServer };
 }
 
-test("rewind removes only questions outside the remaining history, including after resume", async () => {
-  const { session, events, records } = await setupRewind();
-  let metadata: Record<string, unknown> | undefined;
-  try {
-    await session.revertConversation({ messageId: "rewind-here" });
-    expect(session.getPendingPermissions().map((p) => p.id)).toEqual([
-      "permission-earlier-pending",
-    ]);
-    metadata = session.describePersistence()!.metadata;
-    expect(metadata.asyncQuestions).toEqual(
-      records.slice(0, 2).map((record) => ({
-        resolution: record.resolution,
-        item: {
-          type: "agentMessage",
-          id: record.item.id,
-          delivery: "async",
-          questions: questionItem.questions,
-        },
-      })),
+test.each([
+  { failRefresh: false, goalQuestion: false },
+  { failRefresh: false, goalQuestion: true },
+  { failRefresh: true, goalQuestion: true },
+])(
+  "legacy rewind retains the same prompt (refresh failure=$failRefresh, autonomous question=$goalQuestion)",
+  async ({ failRefresh, goalQuestion }) => {
+    const { session, events, records, appServer } = await setupRewind(
+      false,
+      failRefresh,
+      goalQuestion,
     );
-    expect(events.filter((e) => e.type === "permission_resolved")).toEqual([
-      expect.objectContaining({ requestId: "permission-removed-pending" }),
-    ]);
-    const history = [];
-    for await (const event of session.streamHistory()) history.push(event);
-    expect(
-      history.some(
-        (e) =>
-          e.type === "timeline" &&
-          e.item.type === "tool_call" &&
-          e.item.callId === "removed-pending",
-      ),
-    ).toBe(false);
-  } finally {
-    await session.close();
-  }
-  const resumed = await setup(metadata);
-  try {
-    expect(resumed.session.getPendingPermissions().map((p) => p.id)).toEqual([
-      "permission-earlier-pending",
-    ]);
-  } finally {
-    await resumed.session.close();
-  }
-});
+    let metadata: Record<string, unknown> | undefined;
+    try {
+      await session.revertConversation({ messageId: "rewind-here" });
+      expect(
+        appServer.requests().filter(({ method }) => method === "thread/rollback"),
+      ).toMatchObject([{ params: { threadId: "forked-thread", numTurns: 1 } }]);
+      expect(session.getPendingPermissions().map((p) => p.id)).toEqual([
+        "permission-earlier-pending",
+      ]);
+      metadata = session.describePersistence()!.metadata;
+      expect(metadata.asyncQuestions).toEqual(
+        records.slice(0, 2).map((record) => ({
+          turnId: "earlier-turn",
+          resolution: record.resolution,
+          item: {
+            type: "agentMessage",
+            id: record.item.id,
+            delivery: "async",
+            questions: questionItem.questions,
+          },
+        })),
+      );
+      expect(events.filter((e) => e.type === "permission_resolved")).toEqual([
+        expect.objectContaining({ requestId: "permission-removed-pending" }),
+        ...(goalQuestion
+          ? [expect.objectContaining({ requestId: "permission-autonomous-pending" })]
+          : []),
+      ]);
+      const history = [];
+      for await (const event of session.streamHistory()) history.push(event);
+      expect(
+        history.some(
+          (e) =>
+            e.type === "timeline" &&
+            e.item.type === "tool_call" &&
+            e.item.callId === "removed-pending",
+        ),
+      ).toBe(false);
+    } finally {
+      await session.close();
+    }
+    const resumed = await setup(metadata);
+    try {
+      expect(resumed.session.getPendingPermissions().map((p) => p.id)).toEqual([
+        "permission-earlier-pending",
+      ]);
+    } finally {
+      await resumed.session.close();
+    }
+  },
+);
 
 test("failed rewind preserves question state", async () => {
   const { session, events } = await setupRewind(true);
   try {
     const before = session.describePersistence();
-    await expect(session.revertConversation({ messageId: "rewind-here" })).rejects.toThrow(
-      "Rewind failed",
-    );
+    const rewind = session.revertConversation({ messageId: "rewind-here" });
+    await expect(rewind).rejects.toThrow("Rewind failed");
+    // The fork was never adopted, so the conversation is known to be unchanged.
+    await expect(rewind).rejects.toBeInstanceOf(RewindNotAppliedError);
     expect(session.describePersistence()).toEqual(before);
     expect(session.getPendingPermissions().map((p) => p.id)).toEqual([
       "permission-earlier-pending",
       "permission-removed-pending",
+      "permission-autonomous-pending",
     ]);
     expect(events.some((e) => e.type === "permission_resolved")).toBe(false);
   } finally {
@@ -184,8 +208,8 @@ test("failed rewind preserves question state", async () => {
   }
 });
 
-async function manage(session: CodexAppServerAgentSession) {
-  const manager = new AgentManager({
+function managerFor(session: CodexAppServerAgentSession): AgentManager {
+  return new AgentManager({
     clients: {
       codex: {
         provider: "codex",
@@ -198,6 +222,10 @@ async function manage(session: CodexAppServerAgentSession) {
     },
     logger: createTestLogger(),
   });
+}
+
+async function manage(session: CodexAppServerAgentSession) {
+  const manager = managerFor(session);
   const agent = await manager.createAgent(
     { provider: "codex", cwd: tmpdir(), model: "gpt-5.4" },
     undefined,
@@ -208,9 +236,20 @@ async function manage(session: CodexAppServerAgentSession) {
 
 test("manager publishes and saves the provider state after rewind", async () => {
   const { session } = await setupRewind();
-  const { manager, agent } = await manage(session);
+  const manager = managerFor(session);
+  // A resumed agent imports the provider history it can rewind.
+  const agent = await manager.resumeAgentFromPersistence(session.describePersistence(), {
+    cwd: tmpdir(),
+    model: "gpt-5.4",
+  });
   try {
     await manager.rewind(agent.id, "rewind-here", "conversation");
+    expect(session.describePersistence().sessionId).toBe("forked-thread");
+    expect(
+      (await manager.fetchTimeline(agent.id, { limit: 0 })).rows.flatMap((row) =>
+        row.item.type === "user_message" ? [row.item.text] : [],
+      ),
+    ).toEqual(["earlier"]);
     const snapshot = manager.getAgent(agent.id)!;
     expect(Array.from(snapshot.pendingPermissions.keys())).toEqual(["permission-earlier-pending"]);
     expect(snapshot.persistence).toEqual(session.describePersistence());
@@ -225,9 +264,11 @@ test("manager snapshots capture pending and answered question state before the t
   const { manager, agent } = await manage(session);
   try {
     await ask();
+    await manager.flush();
     const [permission] = session.getPendingPermissions();
     expect(manager.getAgent(agent.id)?.persistence?.metadata?.asyncQuestions).toEqual([
       {
+        turnId: "native-turn",
         item: {
           type: "agentMessage",
           id: questionItem.id,
@@ -239,6 +280,7 @@ test("manager snapshots capture pending and answered question state before the t
     await manager.respondToPermission(agent.id, permission.id, answer);
     expect(manager.getAgent(agent.id)?.persistence?.metadata?.asyncQuestions).toEqual([
       {
+        turnId: "native-turn",
         item: {
           type: "agentMessage",
           id: questionItem.id,
@@ -258,6 +300,7 @@ test("concurrent answers deliver only one response to the active Codex turn", as
   const { manager, agent } = await manage(session);
   try {
     await ask();
+    await manager.flush();
     const [permission] = session.getPendingPermissions();
     const results = await Promise.allSettled([
       manager.respondToPermission(agent.id, permission.id, answer),
@@ -278,6 +321,7 @@ test("a failed submission releases the request so the user can retry", async () 
   const { manager, agent } = await manage(session);
   try {
     await ask();
+    await manager.flush();
     const [permission] = session.getPendingPermissions();
     await expect(manager.respondToPermission(agent.id, permission.id, answer)).rejects.toThrow(
       "Delivery failed",
@@ -291,37 +335,44 @@ test("a failed submission releases the request so the user can retry", async () 
   }
 });
 
-test("shows an async question, keeps streaming, and delivers its answer without interrupting", async () => {
-  const { session, appServer, events, ask, say } = await setup();
-  try {
-    await ask();
-    const [permission] = session.getPendingPermissions();
-    expect(permission).toMatchObject({
-      kind: "question",
-      input: {
-        questions: [
-          {
-            header: "Question 1",
-            question: "Which color?",
-            isOther: true,
-            options: [{ label: "Blue" }, { label: "Green" }],
-          },
-        ],
-      },
-    });
-    await say("I am still inspecting the project.");
-    expect(
-      events.some(
-        (event) =>
-          event.type === "timeline" &&
-          event.item.type === "assistant_message" &&
-          event.item.text.includes("still inspecting"),
-      ),
-    ).toBe(true);
-    await session.respondToPermission(permission.id, answer);
-    expect(session.getPendingPermissions()).toEqual([]);
-    expect(appServer.requests().filter((request) => request.method === "turn/steer")).toMatchObject(
-      [
+test.each(["0", "Question 1"])(
+  "steers an async answer keyed by %s without interrupting",
+  async (key) => {
+    const { session, appServer, events, ask, say } = await setup();
+    try {
+      await ask();
+      const [permission] = session.getPendingPermissions();
+      expect(permission).toMatchObject({
+        kind: "question",
+        input: {
+          questions: [
+            {
+              id: "0",
+              header: "Question 1",
+              question: "Which color?",
+              isOther: true,
+              options: [{ label: "Blue" }, { label: "Green" }],
+            },
+          ],
+        },
+      });
+      await say("I am still inspecting the project.");
+      expect(
+        events.some(
+          (event) =>
+            event.type === "timeline" &&
+            event.item.type === "assistant_message" &&
+            event.item.text.includes("still inspecting"),
+        ),
+      ).toBe(true);
+      await session.respondToPermission(permission.id, {
+        behavior: "allow",
+        updatedInput: { answers: { [key]: "Green" } },
+      });
+      expect(session.getPendingPermissions()).toEqual([]);
+      expect(
+        appServer.requests().filter((request) => request.method === "turn/steer"),
+      ).toMatchObject([
         {
           params: {
             expectedTurnId: "native-turn",
@@ -329,20 +380,20 @@ test("shows an async question, keeps streaming, and delivers its answer without 
             input: [{ type: "text", text: expect.stringContaining("Which color?\nGreen") }],
           },
         },
-      ],
-    );
-    expect(appServer.requests().filter((request) => request.method === "turn/interrupt")).toEqual(
-      [],
-    );
-    expect(
-      events.some(
-        (event) => event.type === "permission_resolved" && event.requestId === permission.id,
-      ),
-    ).toBe(true);
-  } finally {
-    await session.close();
-  }
-});
+      ]);
+      expect(appServer.requests().filter((request) => request.method === "turn/interrupt")).toEqual(
+        [],
+      );
+      expect(
+        events.some(
+          (event) => event.type === "permission_resolved" && event.requestId === permission.id,
+        ),
+      ).toBe(true);
+    } finally {
+      await session.close();
+    }
+  },
+);
 
 test("keeps a failed answer pending for retry", async () => {
   const { session, ask } = await setup(undefined, true);
@@ -368,10 +419,10 @@ test("Stop dismisses async questions before cancellation and keeps them dismisse
         metadata = first.session.describePersistence()!.metadata;
       }
     });
-    const interrupting = first.session.interrupt();
+    const interrupted = first.session.interrupt();
     await first.appServer.waitForRequest("turn/interrupt");
     await first.finish("interrupted");
-    await interrupting;
+    await interrupted;
     expect(first.session.getPendingPermissions()).toEqual([]);
     expect(metadata?.asyncQuestions).toEqual([
       expect.objectContaining({ resolution: "dismissed" }),
@@ -434,5 +485,139 @@ test("restores unanswered questions and does not reopen answered questions on du
     ).toBe(false);
   } finally {
     await resumed.session.close();
+  }
+});
+
+test("steers an async answer containing an enabled Codex skill token without failing", async () => {
+  const appServer = createFakeCodexAppServer({
+    "skills/list": () => ({
+      data: [
+        {
+          cwd: tmpdir(),
+          skills: [
+            {
+              name: "marker-skill",
+              description: "Marker skill.",
+              path: "/workspace/skills/marker-skill/SKILL.md",
+            },
+          ],
+          errors: [],
+        },
+      ],
+    }),
+    "turn/steer": () => ({ turnId: "native-turn" }),
+  });
+  const session = new CodexAppServerAgentSession(
+    { provider: "codex", cwd: tmpdir(), model: "gpt-5.4", modeId: "full-access" },
+    null,
+    createTestLogger(),
+    async () => appServer.child,
+  );
+  try {
+    await session.startTurn("Ask me a question.");
+    const started = waitForNextEvent(session, "turn_started");
+    appServer.startsTurn({ threadId: "thread-1", turnId: "native-turn" });
+    await started;
+    const shown = waitForTimelineToolCall(session, questionItem.id);
+    appServer.child.stdout.write(
+      JSON.stringify({
+        method: "item/completed",
+        params: { threadId: "thread-1", turnId: "native-turn", item: questionItem },
+      }) + "\n",
+    );
+    await shown;
+    const [permission] = session.getPendingPermissions();
+    expect(permission).toBeDefined();
+
+    await session.respondToPermission(permission!.id, {
+      behavior: "allow",
+      updatedInput: { answers: { "0": "Use /marker-skill" } },
+    });
+
+    expect(session.getPendingPermissions()).toEqual([]);
+    expect(appServer.requests().filter((request) => request.method === "turn/steer")).toMatchObject(
+      [
+        {
+          params: {
+            expectedTurnId: "native-turn",
+            input: [{ type: "text", text: expect.stringContaining("Use /marker-skill") }],
+          },
+        },
+      ],
+    );
+    appServer.assertNoErrors();
+  } finally {
+    await session.close();
+  }
+});
+
+test("keeps a late async answer containing an enabled Codex skill token literal on the follow-up turn", async () => {
+  const appServer = createFakeCodexAppServer({
+    "skills/list": () => ({
+      data: [
+        {
+          cwd: tmpdir(),
+          skills: [
+            {
+              name: "marker-skill",
+              description: "Marker skill.",
+              path: "/workspace/skills/marker-skill/SKILL.md",
+            },
+          ],
+          errors: [],
+        },
+      ],
+    }),
+  });
+  const session = new CodexAppServerAgentSession(
+    { provider: "codex", cwd: tmpdir(), model: "gpt-5.4", modeId: "full-access" },
+    null,
+    createTestLogger(),
+    async () => appServer.child,
+  );
+  try {
+    await session.startTurn("Ask me a question.");
+    const started = waitForNextEvent(session, "turn_started");
+    appServer.startsTurn({ threadId: "thread-1", turnId: "native-turn" });
+    await started;
+    const shown = waitForTimelineToolCall(session, questionItem.id);
+    appServer.child.stdout.write(
+      JSON.stringify({
+        method: "item/completed",
+        params: { threadId: "thread-1", turnId: "native-turn", item: questionItem },
+      }) + "\n",
+    );
+    await shown;
+    const completed = waitForNextEvent(session, "turn_completed");
+    appServer.completeTurn({ threadId: "thread-1" });
+    await completed;
+
+    const [permission] = session.getPendingPermissions();
+    expect(permission).toBeDefined();
+    const result = await session.respondToPermission(permission!.id, {
+      behavior: "allow",
+      updatedInput: { answers: { "0": "Show /marker-skill in the example." } },
+    });
+    expect(result?.followUpPrompt).toBe(
+      "Answers to your questions:\n\nWhich color?\nShow /marker-skill in the example.",
+    );
+
+    await session.startTurn(result!.followUpPrompt!);
+
+    const turnStarts = appServer.requests().filter((request) => request.method === "turn/start");
+    expect(turnStarts[turnStarts.length - 1]?.params).toEqual(
+      expect.objectContaining({
+        input: [
+          {
+            type: "text",
+            text: "Answers to your questions:\n\nWhich color?\nShow /marker-skill in the example.",
+            text_elements: [],
+          },
+        ],
+      }),
+    );
+    appServer.assertNoErrors();
+  } finally {
+    await session.close();
   }
 });

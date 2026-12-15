@@ -189,9 +189,12 @@ test.each(["manual", "merged"] as const)(
         expect(snapshot(cwd)).toEqual(before);
         await ctx.client.restoreWorkspace(id);
         // Explicit worktree removal leaves a legacy-style missing checkout.
-        expect(
-          (await ctx.client.archivePaseoWorktree({ worktreePath: cwd, scope: "worktree" })).success,
-        ).toBe(true);
+        const removed = await ctx.client.archivePaseoWorktree({
+          worktreePath: cwd,
+          scope: "worktree",
+          force: true,
+        });
+        expect(removed).toMatchObject({ success: true, removedDirectory: true });
         expect(await ctx.client.inspectWorkspaceRecovery(id)).toMatchObject({ action: "restore" });
         await ctx.client.restoreWorkspace(id);
         expect(git(cwd, "rev-parse", "HEAD")).toBe(before.head);

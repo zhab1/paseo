@@ -37,7 +37,6 @@ export {
   ensurePrivateDirectory,
   isSameDaemonInstance,
   readDaemonInstance,
-  readLocalCredentialForTarget,
   resolvePaseoHome,
   waitForDaemonReady,
   type DaemonInstance,
