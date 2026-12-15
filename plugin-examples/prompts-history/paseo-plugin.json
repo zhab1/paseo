@@ -1,0 +1,6 @@
+{
+  "id": "prompts-history",
+  "name": "Prompts History",
+  "description": "Browse and copy sent prompt text from an existing chat.",
+  "requirements": { "paseo": ">=0.18.1" }
+}
