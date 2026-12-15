@@ -274,7 +274,7 @@ async function resolveDaemonBinding(
     throw new Error(
       "The retained daemon logs do not prove which Codex thread belongs to this Paseo chat. " +
         "Look for an original or rotated daemon log from the original Linux host with a turn record that names both the Paseo agent ID and Codex thread UUID. " +
-        "The Codex directory alone is insufficient to identify the chat. If you cannot find that log, leave the saved Paseo chat and native Codex files intact.",
+        "The Codex directory alone is insufficient to identify the chat. Keep the existing daemon logs, saved Paseo chat, and native Codex files intact, even if the matching log is unavailable.",
     );
   }
   // With an inferred ID, earlier entries must also be checked for another owner.
