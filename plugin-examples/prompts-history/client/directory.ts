@@ -1,4 +1,5 @@
 import type { PluginClientContext } from "@getpaseo/plugin/client";
+import { accessDenied } from "./scan.ts";
 
 type Paseo = Pick<PluginClientContext["paseo"], "agents" | "observeEvents">;
 type Agent = Pick<
@@ -45,9 +46,10 @@ export function observeAgents(
     if (agents.delete(agentId)) place(agentId, null);
   }
 
-  function recover() {
+  function recover(error: unknown) {
     stop?.();
     stop = undefined;
+    if (accessDenied(error)) for (const id of agents.keys()) remove(id);
     if (signal.aborted || retry !== undefined) return;
     const delay = Math.min(30_000, 1_000 * 4 ** Math.min(failures++, 3));
     retry = setTimeout(() => {
@@ -91,13 +93,13 @@ export function observeAgents(
           if (message.payload.kind === "remove") remove(message.payload.agentId);
           else apply(message.payload.agent);
         },
-        error() {
-          if (stop === release) recover();
+        error(error) {
+          if (stop === release) recover(error);
         },
       });
       if (stop !== release) unsubscribe();
-    } catch {
-      recover();
+    } catch (error) {
+      recover(error);
     }
   }
 

@@ -1,4 +1,5 @@
 import {
+  accessDenied,
   readPrompts,
   type Cursor,
   type Prompt,
@@ -37,17 +38,9 @@ function samePrompt(previous: Prompt | undefined, current: Prompt) {
   );
 }
 
-function accessDenied(error: unknown) {
-  return (
-    typeof error === "object" &&
-    error !== null &&
-    "code" in error &&
-    (error.code === "access_denied" || error.code === "permission_denied")
-  );
-}
-
 const promptLimit = 64;
 const textLimit = 256 * 1024;
+const scansPerLoad = 8;
 const empty: View = {
   offset: 0,
   hasOlder: false,
@@ -80,6 +73,7 @@ export class History {
   private failed: View["failed"] = null;
   private disposed = false;
   private stop?: Observation;
+  private waitingForObservationError = false;
 
   constructor(agentId: string, timeline: Pick<Timeline, "refetch" | "subscribe">) {
     this.agentId = agentId;
@@ -120,7 +114,7 @@ export class History {
     if (this.disposed) return;
     const index = this.index;
     const next: View = {
-      prompt: this.rows[index],
+      prompt: this.waitingForObservationError ? undefined : this.rows[index],
       offset: this.offset === null || (this.newer && this.dirty) ? null : this.offset + index,
       hasOlder: Boolean(this.older) || index + 1 < this.rows.length,
       hasNewer: Boolean(this.newer) || index > 0,
@@ -167,13 +161,15 @@ export class History {
   private releaseObservation() {
     const stop = this.stop;
     this.stop = undefined;
+    this.waitingForObservationError = false;
     this.reading = undefined;
     stop?.();
   }
 
-  private loseObservation() {
+  private loseObservation(denied = false) {
     this.releaseObservation();
-    this.requireValidation();
+    if (denied) this.reset();
+    else this.requireValidation();
     this.failed = "observation";
     this.publish();
   }
@@ -181,11 +177,19 @@ export class History {
   private watch() {
     if (this.stop || this.disposed || !this.listeners.size) return;
     try {
+      let ready = false;
       const subscription = this.timeline.subscribe((update) => {
         if (this.disposed || update.agentId !== this.agentId || this.stop !== subscription) return;
         const { event } = update;
         if (event.type === "error") {
-          this.loseObservation();
+          const denied = accessDenied(event.error);
+          if (ready || denied) this.loseObservation(denied);
+          else {
+            // The generic event can precede the structured readiness error.
+            this.waitingForObservationError = true;
+            this.requireValidation();
+            this.publish();
+          }
           return;
         }
         if (event.type === "replacement" || String(event.type) === "rewind") {
@@ -203,11 +207,18 @@ export class History {
         this.resume();
       });
       this.stop = subscription;
-      void subscription.ready.catch(() => {
-        if (this.stop === subscription) this.loseObservation();
-      });
-    } catch {
-      this.loseObservation();
+      void subscription.ready.then(
+        () => {
+          ready = true;
+          if (this.stop === subscription && this.waitingForObservationError) this.loseObservation();
+          return undefined;
+        },
+        (error) => {
+          if (this.stop === subscription) this.loseObservation(accessDenied(error));
+        },
+      );
+    } catch (error) {
+      this.loseObservation(accessDenied(error));
     }
   }
 
@@ -311,7 +322,12 @@ export class History {
     return added;
   }
 
-  private advanceWindow(page: PromptPage, direction: ReadDirection, added: number) {
+  private advanceWindow(
+    page: PromptPage,
+    direction: ReadDirection,
+    added: number,
+    canContinue: boolean,
+  ) {
     if (direction === "after") {
       this.newer = page.hasNewer ? page.endCursor : null;
       if (!this.newer) this.offset = 0;
@@ -322,15 +338,16 @@ export class History {
     }
     if (page.endCursor && (!this.head || this.head.seq < page.endCursor.seq))
       this.head = page.endCursor;
-    if (direction === "after" && page.hasNewer && !this.seek) {
-      // Reconnect is catching up. Keep using the cursor even between RPCs with no user rows.
+    if (direction === "after" && page.hasNewer && !this.seek && canContinue) {
+      // Continue live catch-up within this load. At the limit, leave the newer
+      // cursor available so the reader can resume with another tap.
       this.head = page.endCursor;
       this.newer = null;
       this.dirty = true;
     }
   }
 
-  private accept(page: PromptPage, request: PromptRequest) {
+  private accept(page: PromptPage, request: PromptRequest, canContinue: boolean) {
     const { direction } = request;
     if (page.reset || (direction !== "tail" && page.epoch !== request.cursor.epoch)) {
       this.reset();
@@ -339,7 +356,7 @@ export class History {
     if (this.epoch !== null && this.epoch !== page.epoch) this.reset();
     this.epoch = page.epoch;
     const previous = this.rows[this.index]?.seq;
-    this.advanceWindow(page, direction, this.mergeRows(page.rows));
+    this.advanceWindow(page, direction, this.mergeRows(page.rows), canContinue);
     if (this.listeners.size && previous !== undefined) this.selected = previous;
     else if (direction !== "before") this.selected = undefined;
     this.advanceSeek();
@@ -383,7 +400,6 @@ export class History {
       await observation.ready;
       return this.stop === observation && !this.disposed;
     } catch {
-      if (this.stop === observation) this.loseObservation();
       return false;
     }
   }
@@ -408,11 +424,11 @@ export class History {
     this.failed = direction;
   }
 
-  private async readNext(request: PromptRequest, generation: number) {
+  private async readNext(request: PromptRequest, generation: number, canContinue: boolean) {
     try {
       const page = await this.readChecked(request, generation);
       if (!this.isCurrent(generation)) return false;
-      const evictedOlder = this.accept(page, request);
+      const evictedOlder = this.accept(page, request, canContinue);
       if (page.timedOut) this.failed = request.direction;
       this.publish();
       return evictedOlder;
@@ -433,7 +449,11 @@ export class History {
     this.publish();
     try {
       let prefetchOlder = true;
-      for (let pages = 0; this.listeners.size && this.reading === reading; pages++) {
+      for (
+        let scans = 0;
+        scans < scansPerLoad && this.listeners.size && this.reading === reading;
+        scans++
+      ) {
         // Subscribe before reading so events that race the page are observed.
         const observation = this.stop;
         if (!observation) break;
@@ -443,12 +463,13 @@ export class History {
           prefetchOlder = false;
           continue;
         }
-        const request = this.request(prefetchOlder && pages < 3);
+        const request = this.request(prefetchOlder && scans < 3);
         if (!request) break;
         // An older prefetch after a newer read can evict the rows just loaded.
         if (request.direction === "after") prefetchOlder = false;
         // Speculation must not reread older rows immediately after evicting them.
-        if (await this.readNext(request, this.generation)) prefetchOlder = false;
+        if (await this.readNext(request, this.generation, scans + 1 < scansPerLoad))
+          prefetchOlder = false;
         if (this.failed) break;
       }
     } finally {

@@ -28,6 +28,19 @@ export interface PromptPage {
 const scanBudgetMs = 1800;
 const firstPageTimeoutMs = 8000;
 
+export function accessDenied(error: unknown) {
+  // Timeline observation events carry the SDK error message, while readiness
+  // and directory errors carry the original error with its structured code.
+  if (typeof error === "string")
+    return /(?:^| )code=(?:access_denied|permission_denied)$/u.test(error);
+  return (
+    typeof error === "object" &&
+    error !== null &&
+    "code" in error &&
+    (error.code === "access_denied" || error.code === "permission_denied")
+  );
+}
+
 // Paseo's timeline content limiter ends shortened text with this marker, and
 // replaces an oversized data URL with the marker alone.
 const truncationMarker = /…\[truncated ([1-9]\d*)(\.\d)? (B|KB|MB)\]$/u;

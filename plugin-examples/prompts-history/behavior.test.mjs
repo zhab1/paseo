@@ -130,7 +130,7 @@ test("the client scan rejects wrong-chat payloads and distinguishes stale epochs
   }
 });
 
-test("the active directory keeps an uncapped snapshot, reconciles placements after reconnect and releases on disposal", async () => {
+test("the active directory reconciles an uncapped snapshot and releases placements on denial", async () => {
   let listener,
     releaseCount = 0;
   const live = new Map();
@@ -180,6 +180,8 @@ test("the active directory keeps an uncapped snapshot, reconciles placements aft
   assert.deepEqual([...live], []);
   listener.update({ type: "agent_update", payload: { kind: "upsert", agent } });
   assert.deepEqual([...live], [["agent-599", "moved-workspace"]]);
+  listener.error(Object.assign(new Error("Synthetic directory denial"), { code: "access_denied" }));
+  assert.equal(live.size, 0);
   stop();
   assert.equal(releaseCount, 1);
   assert.equal(live.size, 0);
@@ -335,7 +337,7 @@ function historyFixture(initialEntries, afterPage, pageSize = 100) {
   let latest = initialEntries;
   let epoch = "timeline";
   let listen;
-  let nextReadyError;
+  let nextReady;
   let nextReadError;
   let gate;
   const calls = [];
@@ -379,9 +381,8 @@ function historyFixture(initialEntries, afterPage, pageSize = 100) {
     subscribe(callback) {
       subscriptionCount++;
       listen = callback;
-      const error = nextReadyError;
-      nextReadyError = undefined;
-      const ready = error ? Promise.reject(error) : Promise.resolve();
+      const ready = nextReady?.() ?? Promise.resolve();
+      nextReady = undefined;
       return Object.assign(
         () => {
           if (listen === callback) listen = undefined;
@@ -403,7 +404,12 @@ function historyFixture(initialEntries, afterPage, pageSize = 100) {
       listen({ agentId: id, event: typeof event === "string" ? { type: event } : event });
     },
     rejectNextReady() {
-      nextReadyError = new Error("Synthetic connection loss");
+      nextReady = () => Promise.reject(new Error("Synthetic connection loss"));
+    },
+    holdNextReady() {
+      const { promise, reject } = Promise.withResolvers();
+      nextReady = () => promise;
+      return reject;
     },
     get subscriptionCount() {
       return subscriptionCount;
@@ -559,6 +565,81 @@ test("a client timeline denial reveals no prompt rows and invalidates an earlier
   assert.equal(history.canAct(cached), false);
 });
 
+test("a generic observation error hides cached text before a denied readiness rejection", async (t) => {
+  const fixture = historyFixture([row(1, "Previously readable")]);
+  t.after(fixture.dispose);
+  const { history } = fixture;
+  const close = history.observe(() => {});
+  await settle();
+  const cached = history.snapshot().prompt;
+  assert.equal(cached.text, "Previously readable");
+  close();
+
+  const reject = fixture.holdNextReady();
+  const closeAgain = history.observe(() => {});
+  assert.equal(history.snapshot().prompt, cached);
+  fixture.emit({ type: "error", error: "Synthetic observation failure" });
+  assert.equal(history.snapshot().prompt, undefined);
+  assert.equal(history.canAct(cached), false);
+  reject(Object.assign(new Error("Synthetic observation denial"), { code: "access_denied" }));
+  await settle();
+  assert.equal(history.snapshot().failed, "observation");
+  assert.deepEqual(fixture.calls, ["tail"]);
+  closeAgain();
+  history.observe(() => {});
+  assert.equal(history.snapshot().prompt, undefined);
+  await settle();
+  assert.equal(history.snapshot().prompt.text, "Previously readable");
+  fixture.emit({
+    type: "error",
+    error: "Synthetic restored observation denial code=permission_denied",
+  });
+  assert.equal(history.snapshot().prompt, undefined);
+  assert.equal(history.snapshot().failed, "observation");
+});
+
+for (const direction of ["before", "after"]) {
+  test(`one ${direction} load across tool-only pages yields a usable continuation`, async (t) => {
+    t.mock.method(Date, "now", () => 0);
+    const first = row(1, "First sent prompt");
+    const latest = row(146, "Latest sent prompt");
+    const rows = [
+      first,
+      ...Array.from({ length: 144 }, (_, index) => row(index + 2, "Tool activity", "tool_call")),
+      latest,
+    ];
+    const fixture = historyFixture(direction === "before" ? rows : [first], undefined, 1);
+    t.after(fixture.dispose);
+    const { history } = fixture;
+    history.observe(() => {});
+    await settle();
+    const start = fixture.calls.length;
+    if (direction === "before") history.move("before");
+    else {
+      fixture.setRows(rows);
+      fixture.emit({ type: "timeline", item: latest.item });
+    }
+    await settle();
+    assert.deepEqual(fixture.calls.slice(start), Array(8 * 12).fill(direction));
+    assert.equal(history.snapshot().pending, false);
+    assert.equal(
+      direction === "before" ? history.snapshot().hasOlder : history.snapshot().hasNewer,
+      true,
+    );
+    assert.equal(
+      history.snapshot().prompt.text,
+      (direction === "before" ? latest : first).item.text,
+    );
+
+    history.move(direction);
+    await settle();
+    assert.equal(
+      history.snapshot().prompt.text,
+      (direction === "before" ? first : latest).item.text,
+    );
+  });
+}
+
 test("the reader walks beyond its bounded window in both directions and keeps boundary requests bounded", async (t) => {
   const fixture = historyFixture(
     Array.from({ length: 155 }, (_, i) => row(i + 1, "Prompt " + (i + 1))),
@@ -662,6 +743,7 @@ test("explicit retry reestablishes both failed observations and rejected initial
   assert.equal(previous.text, "First");
   fixture.emit("error");
   assert.equal(history.snapshot().failed, "observation");
+  assert.equal(history.snapshot().prompt, previous);
   assert.equal(history.canAct(previous), false);
   fixture.setRows([row(1, "First"), row(2, "Second")]);
   history.retry();
