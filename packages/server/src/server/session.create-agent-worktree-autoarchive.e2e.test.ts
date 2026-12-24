@@ -1,5 +1,6 @@
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, expect, test } from "vitest";
@@ -14,6 +15,7 @@ import {
 import type { CreateAgentOptions } from "./test-utils/index.js";
 import type { CreateAgentWorktreeTarget } from "./messages.js";
 import { createRealpathAwarePathMatcher } from "../utils/path.js";
+import { withHomeAgentStorage } from "./test-utils/agent-storage.js";
 import { CLIENT_CAPS } from "@getpaseo/protocol/client-capabilities";
 
 let ctx: DaemonTestContext;
@@ -26,7 +28,7 @@ beforeEach(async () => {
 afterEach(async () => {
   await ctx.cleanup();
   for (const tempRoot of tempRoots.splice(0)) {
-    rmSync(tempRoot, { recursive: true, force: true });
+    await rm(tempRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
 });
 
@@ -157,17 +159,19 @@ test("create_agent_request creates a worktree and auto-archives both after the f
 
   await ctx.client.waitForFinish(created.id, 10000);
 
-  // Auto-archive is asynchronous after the agent turn completes.
+  // Auto-archive is asynchronous after the agent turns complete; poll until the
+  // last-reference worktree directory is gone.
   await expectAgentAbsentFromActiveList(created.id);
-  expect(existsSync(created.cwd)).toBe(true);
+  await expect.poll(() => existsSync(created.cwd), { timeout: 10000, interval: 100 }).toBe(false);
   // Archived tabs can continue asking for history, and those reads are served from
-  // persisted state, without reactivating the workspace.
+  // persisted state. They must not recreate the removed worktree or its workspace
+  // observation, and must not compromise the next agent lifecycle.
   const staleTimelineReads = await Promise.allSettled(
     Array.from({ length: 10 }, () => ctx.client.fetchAgentTimeline(created.id, { limit: 20 })),
   );
   expect(staleTimelineReads.every((result) => result.status === "fulfilled")).toBe(true);
-  expect(existsSync(created.cwd)).toBe(true);
-  await expect.poll(async () => (await ctx.client.fetchWorkspaces()).entries).toHaveLength(0);
+  expect(existsSync(created.cwd)).toBe(false);
+  expect((await ctx.client.fetchWorkspaces()).entries).toHaveLength(0);
   const subsequent = await ctx.client.createAgent({
     config: { ...getFullAccessConfig("codex"), cwd: repoDir },
     initialPrompt: "Say done.",
@@ -220,7 +224,7 @@ test("create_agent_request auto-archives a nested workspace from an existing Pas
       { timeout: 10000, interval: 100 },
     )
     .toBe(false);
-  expect(existsSync(created.cwd)).toBe(true);
+  await expect.poll(() => existsSync(created.cwd), { timeout: 10000, interval: 100 }).toBe(false);
   expect(existsSync(source.worktreePath)).toBe(true);
 
   await ctx.client.archivePaseoWorktree({ worktreePath: source.worktreePath });
@@ -347,7 +351,7 @@ test("archiving a created worktree removes the directory on last reference", asy
   const created = await createAgentInBranchOffWorktree();
 
   await ctx.client.waitForFinish(created.agentId, 10000);
-  await ctx.client.archivePaseoWorktree({ worktreePath: created.worktreePath, scope: "worktree" });
+  await ctx.client.archivePaseoWorktree({ worktreePath: created.worktreePath });
 
   await expectAgentAbsentFromActiveList(created.agentId);
   await expectWorktreeListEmpty(created.repoDir);
@@ -437,13 +441,10 @@ test("create_agent_request fails cleanly when worktree creation cannot resolve t
   await expectWorktreeListEmpty(repoDir);
 });
 
-/** Every agent id with a record under `$PASEO_HOME/agents`, whatever its cwd bucket. */
-function storedAgentIds(): string[] {
-  const root = path.join(ctx.daemon.paseoHome, "agents");
-  if (!existsSync(root)) return [];
-  return readdirSync(root, { recursive: true, encoding: "utf8" })
-    .filter((entry) => entry.endsWith(".json"))
-    .map((entry) => path.basename(entry, ".json"));
+/** Every stored agent id, whatever its cwd. */
+async function storedAgentIds(): Promise<string[]> {
+  const records = await withHomeAgentStorage(ctx.daemon.paseoHome, (storage) => storage.listAll());
+  return records.map((record) => record.id);
 }
 
 test("background workspaces keep durable agents addressable through restart and archive", async () => {
@@ -460,7 +461,7 @@ test("background workspaces keep durable agents addressable through restart and 
       (entry) => entry.id,
     ),
   ).toContain(hidden.workspaceId);
-  expect(storedAgentIds()).toContain(hidden.id);
+  expect(await storedAgentIds()).toContain(hidden.id);
   expect((await ctx.client.fetchWorkspaces()).entries).not.toContainEqual(
     expect.objectContaining({ id: hidden.workspaceId }),
   );
@@ -524,7 +525,7 @@ test("background workspaces keep durable agents addressable through restart and 
     (await ctx.client.fetchAgentTimeline(hidden.id, { limit: 20 })).entries.length,
   ).toBeGreaterThan(0);
   const homeRoot = path.dirname(ctx.daemon.paseoHome);
-  tempRoots.push(ctx.daemon.staticDir);
+  tempRoots.push(ctx.daemon.workDir);
   await ctx.client.close();
   await ctx.daemon.daemon.stop();
   await ctx.daemon.daemon.agentManager.flush();
@@ -654,7 +655,7 @@ test("a background agent in a visible workspace is hidden from default discovery
   });
 
   const homeRoot = path.dirname(ctx.daemon.paseoHome);
-  tempRoots.push(ctx.daemon.staticDir);
+  tempRoots.push(ctx.daemon.workDir);
   await ctx.client.close();
   await ctx.daemon.daemon.stop();
   await ctx.daemon.daemon.agentManager.flush();

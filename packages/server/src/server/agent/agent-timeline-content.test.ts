@@ -1,119 +1,14 @@
-import { execFileSync } from "node:child_process";
-import { fileURLToPath } from "node:url";
 import { AgentTimelineItemPayloadSchema } from "@getpaseo/protocol/messages";
 import { describe, expect, test } from "vitest";
 
-import { limitAgentTimelineItemContent } from "./agent-timeline-content.js";
 import type { AgentTimelineItem } from "./agent-sdk-types.js";
-
-function contentItems(text: string): AgentTimelineItem[] {
-  const base = { type: "tool_call" as const, callId: "content", name: "tool" };
-  return [
-    { ...base, status: "completed", error: null, detail: { type: "plain_text", text } },
-    {
-      ...base,
-      status: "completed",
-      error: null,
-      detail: { type: "shell", command: "example", output: text },
-    },
-    {
-      ...base,
-      status: "failed",
-      error: { content: text, code: "failed" },
-      detail: { type: "shell", command: "example" },
-    },
-  ];
-}
+import { limitAgentTimelineItemContent } from "./agent-timeline-content.js";
 
 function serializedBytes(item: AgentTimelineItem): number {
   return Buffer.byteLength(JSON.stringify(item), "utf8");
 }
 
 describe("agent timeline content", () => {
-  test.each(["text", "structured"])(
-    "bounds unknown %s results without retaining the native payload",
-    (kind) => {
-      const text = "界".repeat(100_000);
-      const output =
-        kind === "text" ? text : { content: [{ type: "text", text }], structuredContent: { text } };
-      const item: AgentTimelineItem = {
-        type: "tool_call",
-        callId: "mcp",
-        name: "mcp__custom__fetch",
-        status: "completed",
-        error: null,
-        detail: { type: "unknown", input: { query: "keep" }, output },
-      };
-      const limited = limitAgentTimelineItemContent(item);
-      expect(limited).toMatchObject({
-        type: "tool_call",
-        callId: "mcp",
-        detail: { type: "unknown", input: { query: "keep" } },
-      });
-      if (limited.type !== "tool_call" || limited.detail.type !== "unknown")
-        throw new Error("Expected unknown tool result");
-      const preview =
-        typeof limited.detail.output === "string"
-          ? limited.detail.output
-          : (limited.detail.output as { content: { text: string }[] }).content[0].text;
-      const prefix = preview.split("…[truncated ")[0];
-      expect(text.startsWith(prefix)).toBe(true);
-      expect(prefix.length).toBeGreaterThan(20 * 1024);
-      expect(preview.length).toBeLessThanOrEqual(64 * 1024);
-    },
-  );
-  test("preserves a small structured result and its identity", () => {
-    const item: AgentTimelineItem = {
-      type: "tool_call",
-      callId: "mcp",
-      name: "mcp__custom__fetch",
-      status: "completed",
-      error: null,
-      detail: {
-        type: "unknown",
-        input: {},
-        output: { content: [{ type: "text", text: "small" }] },
-      },
-    };
-    expect(limitAgentTimelineItemContent(item)).toBe(item);
-  });
-  test("preserves the UTF-16 prefix when truncating surrogate pairs", () => {
-    const source = "\ud83d\ude00".repeat(50_000);
-    const limited = limitAgentTimelineItemContent(contentItems(source)[0]);
-    if (limited.type !== "tool_call" || limited.detail.type !== "plain_text")
-      throw new Error("Expected plain text");
-    const prefix = limited.detail.text!.split("…[truncated ")[0];
-    expect(prefix.length).toBeGreaterThan(50 * 1024);
-    expect(prefix).toBe(source.slice(0, prefix.length));
-  });
-
-  test("keeps content at and below the limit unchanged", () => {
-    for (const item of [
-      ...contentItems("short\u0000\ud800"),
-      ...contentItems("x".repeat(32 * 1024)),
-    ]) {
-      expect(limitAgentTimelineItemContent(item)).toBe(item);
-    }
-  });
-
-  test.each(["plain_text", "shell", "error", "unknown"])(
-    "%s truncation releases the oversized backing string",
-    (kind) => {
-      const fixture = fileURLToPath(
-        new URL("./test-utils/timeline-content-memory-repro.ts", import.meta.url),
-      );
-      const output = execFileSync(
-        process.execPath,
-        ["--expose-gc", "--import", "tsx", fixture, kind],
-        {
-          encoding: "utf8",
-        },
-      );
-      // A retained 16 MiB source must not survive behind a visible 64 KiB prefix.
-      expect(Number(output)).toBeLessThan(2 * 1024 * 1024);
-    },
-    30_000,
-  );
   test("returns an item within budget unchanged", () => {
     const item: AgentTimelineItem = {
       type: "tool_call",

@@ -122,11 +122,12 @@ function selectProjectedEntriesTail(
   limit: number,
   bounds: { minSeq: number; maxSeq: number },
 ): ProjectedTimelinePageSelection {
-  const start = limit === 0 ? 0 : Math.max(0, projectedAll.length - limit);
-  // Preserve the fork's bounded tail/reset contract in the pre-index oracle.
-  const reset = projectedAll
-    .slice(0, start)
-    .some((entry) => entry.seqEnd >= projectedAll[start].seqStart);
+  let start = limit === 0 ? 0 : Math.max(0, projectedAll.length - limit);
+  // Include earlier display anchors with updates in the selected source window,
+  // so a tail certifies contiguous coverage even with interleaved tool updates.
+  for (let i = start - 1; i >= 0; i--) {
+    if (projectedAll[i].seqEnd >= projectedAll[start].seqStart) start = i;
+  }
   const selected = projectedAll.slice(start);
   return {
     entries: selected,
@@ -134,7 +135,6 @@ function selectProjectedEntriesTail(
     endSeq: bounds.maxSeq,
     hasOlder: start > 0,
     hasNewer: false,
-    reset,
   };
 }
 

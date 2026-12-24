@@ -1,13 +1,17 @@
 import { z } from "zod";
 import type { Logger } from "pino";
 
-import type { AgentPermissionRequest } from "./agent-sdk-types.js";
+import {
+  AGENT_MODE_PERMISSION_TIERS,
+  type AgentPermissionRequest,
+  type AgentProvider,
+} from "./agent-sdk-types.js";
 import type { AgentManager, ManagedAgent, WaitForAgentResult } from "./agent-manager.js";
 import { curateAgentActivity } from "./activity-curator.js";
+import { selectItemsByProjectedLimit } from "./timeline-projection.js";
 import type { AgentStorage, StoredAgentRecord } from "./agent-storage.js";
 import { serializeAgentSnapshot } from "../messages.js";
 import { StoredScheduleSchema } from "@getpaseo/protocol/schedule/types";
-import type { AgentProvider } from "./agent-sdk-types.js";
 
 export const AgentProviderEnum = z.string();
 
@@ -20,6 +24,8 @@ export const ProviderModeSchema = z
     description: z.string().nullish(),
     icon: z.string().nullish(),
     colorTier: z.string().nullish(),
+    permissionTier: z.enum(AGENT_MODE_PERMISSION_TIERS).nullish(),
+    isUnattended: z.boolean().nullish(),
   })
   .passthrough();
 
@@ -30,6 +36,8 @@ export const ProviderSummarySchema = z
     description: z.string().nullish(),
     enabled: z.boolean().optional().default(true),
     modes: z.array(ProviderModeSchema).nullish(),
+    status: z.string(),
+    error: z.string().optional(),
   })
   .passthrough();
 
@@ -70,13 +78,13 @@ export function resolveRequiredProviderModel(
   const providerInput = providerValue.trim();
   const slashIndex = providerInput.indexOf("/");
   if (slashIndex <= 0 || slashIndex === providerInput.length - 1) {
-    throw new Error("provider must be provider/model, for example codex/gpt-5.4");
+    throw new Error("provider must use the <provider>/<model> format");
   }
 
   const provider = providerInput.slice(0, slashIndex).trim();
   const model = providerInput.slice(slashIndex + 1).trim();
   if (!provider || !model) {
-    throw new Error("provider must be provider/model, for example codex/gpt-5.4");
+    throw new Error("provider must use the <provider>/<model> format");
   }
 
   return {
@@ -141,8 +149,13 @@ export async function waitForAgentWithTimeout(
   } catch (error) {
     if (error instanceof Error && error.message === "wait timeout") {
       const snapshot = agentManager.getAgent(agentId);
-      const recent = agentManager.fetchTimeline(agentId, { limit: 5 });
-      const recentActivity = curateAgentActivity(recent.rows.map((row) => row.item));
+      const timeline = await agentManager.getTimeline(agentId);
+      const recent = selectItemsByProjectedLimit({
+        items: timeline,
+        direction: "tail",
+        limit: 5,
+      });
+      const recentActivity = curateAgentActivity(recent.items);
       const waitedSeconds = Math.round(AGENT_WAIT_TIMEOUT_MS / 1000);
       const message = `Awaiting the agent timed out after ${waitedSeconds}s. This does not mean the agent failed - it is still running. Call get_agent_status to check on it, or continue with other work if you will receive a finish notification.\n\nRecent activity:\n${recentActivity}`;
       return {

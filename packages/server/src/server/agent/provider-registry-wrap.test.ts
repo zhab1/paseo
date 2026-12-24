@@ -4,13 +4,16 @@ import type {
   AgentCapabilityFlags,
   AgentPromptInput,
   AgentSession,
+  AgentSessionConfig,
   AgentStreamEvent,
   AgentRuntimeInfo,
   SteerActiveTurnOptions,
   SteerResult,
   ImportedTimelineEntry,
 } from "./agent-sdk-types.js";
-import { wrapSessionProvider } from "./provider-registry.js";
+import { buildProviderRegistry, wrapSessionProvider } from "./provider-registry.js";
+import type { AgentClient } from "./agent-sdk-types.js";
+import { createTestLogger } from "../../test-utils/test-logger.js";
 
 type OptionalAgentSessionMethodName = {
   [K in keyof AgentSession]-?: undefined extends AgentSession[K]
@@ -21,7 +24,6 @@ type OptionalAgentSessionMethodName = {
 }[keyof AgentSession];
 
 const OPTIONAL_AGENT_SESSION_METHOD_NAMES = [
-  "getActiveTurnId",
   "steerActiveTurn",
   "listCommands",
   "setModel",
@@ -62,10 +64,6 @@ const RUNTIME_INFO: AgentRuntimeInfo = {
 class FakeSession implements AgentSession {
   readonly provider = "claude";
   id = "session-1";
-  activeTurnId: string | null = "turn-1";
-  getActiveTurnId(): string | null {
-    return this.activeTurnId;
-  }
   capabilities = CAPABILITIES;
   initialTimeline: ImportedTimelineEntry[] = [
     { item: { type: "assistant_message", id: "initial", text: "Provider setup" } },
@@ -224,9 +222,6 @@ describe("wrapSessionProvider", () => {
   test("keeps provider-owned session values live", () => {
     const session = new FakeSession();
     const wrapped = wrapSessionProvider("custom-claude", session);
-    expect(wrapped.getActiveTurnId?.()).toBe("turn-1");
-    session.activeTurnId = null;
-    expect(wrapped.getActiveTurnId?.()).toBeNull();
     session.id = "session-2";
     session.capabilities = { ...CAPABILITIES, supportsMcpServers: false };
     expect(wrapped.id).toBe("session-2");
@@ -234,6 +229,32 @@ describe("wrapSessionProvider", () => {
     expect(wrapped.initialTimeline).toEqual(session.initialTimeline);
     session.steerActiveTurn = undefined;
     expect(wrapped.steerActiveTurn).toBeUndefined();
+  });
+
+  test("reports the derived provider inside model_changed runtime info", () => {
+    class ModelChangingSession extends FakeSession {
+      override subscribe(callback: (event: AgentStreamEvent) => void) {
+        callback({
+          type: "model_changed",
+          provider: "claude",
+          runtimeInfo: { ...RUNTIME_INFO, provider: "claude", model: "sonnet" },
+        });
+        return () => {};
+      }
+    }
+    const events: AgentStreamEvent[] = [];
+
+    wrapSessionProvider("custom-claude", new ModelChangingSession()).subscribe((event) =>
+      events.push(event),
+    );
+
+    expect(events).toEqual([
+      expect.objectContaining({
+        type: "model_changed",
+        provider: "custom-claude",
+        runtimeInfo: expect.objectContaining({ provider: "custom-claude", model: "sonnet" }),
+      }),
+    ]);
   });
 
   test("propagates steering failure without interrupting or replacing the turn", async () => {
@@ -255,5 +276,68 @@ describe("wrapSessionProvider", () => {
     const session: AgentSession = new FakeSession();
     session.steerActiveTurn = undefined;
     expect(wrapSessionProvider("custom-claude", session).steerActiveTurn).toBeUndefined();
+  });
+});
+
+describe("wrapClientProvider", () => {
+  test("forwards listCommands with inner provider identity and merged defaults", async () => {
+    const seenConfigs: AgentSessionConfig[] = [];
+    const inner: AgentClient = {
+      provider: "opencode",
+      capabilities: CAPABILITIES,
+      async isAvailable() {
+        return true;
+      },
+      async createSession() {
+        throw new Error("unexpected createSession fallback");
+      },
+      async resumeSession() {
+        throw new Error("not implemented");
+      },
+      async listCommands(config) {
+        seenConfigs.push(config);
+        return [{ name: "status", description: "Show status" }];
+      },
+    };
+
+    const registry = buildProviderRegistry(createTestLogger(), {
+      pluginProviders: {
+        "custom-opencode": {
+          id: "custom-opencode",
+          label: "Custom OpenCode",
+          description: "Wrapped test client",
+          docsUrl: null,
+          requiresConfiguration: false,
+          supportsLaunchWrap: false,
+          modes: [],
+          capabilities: CAPABILITIES,
+          createClient: () => inner,
+          fetchCatalog: async () => ({
+            provider: "custom-opencode",
+            label: "Custom OpenCode",
+            capabilities: CAPABILITIES,
+            models: [],
+          }),
+        } as never,
+      },
+      providerOverrides: {
+        "custom-opencode": {
+          options: { model: "default-model" },
+        } as never,
+      },
+    });
+
+    const wrapped = registry["custom-opencode"]!.createClient(createTestLogger());
+    expect(wrapped.listCommands).toBeDefined();
+    await expect(
+      wrapped.listCommands!({ provider: "custom-opencode", cwd: "/tmp/repo" }),
+    ).resolves.toEqual([{ name: "status", description: "Show status" }]);
+    expect(seenConfigs).toEqual([
+      {
+        provider: "opencode",
+        cwd: "/tmp/repo",
+        providerOptions: { model: "default-model" },
+      },
+    ]);
   });
 });

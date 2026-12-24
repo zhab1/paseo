@@ -2,20 +2,24 @@ import { formatSystemNotificationPrompt } from "../agent/agent-messages/index.js
 import { randomUUID } from "node:crypto";
 import { stat } from "node:fs/promises";
 import { join } from "node:path";
-import type { Logger } from "pino";
+import { SCHEDULE_PLUGIN_ACCOUNT, type DaemonCaller } from "../authorization/index.js";
 import type { AgentManager } from "../agent/agent-manager.js";
-import type { AgentSessionConfig, AgentStreamEvent } from "../agent/agent-sdk-types.js";
+import type { AgentSessionConfig } from "../agent/agent-sdk-types.js";
 import type { AgentStorage } from "../agent/agent-storage.js";
 import { curateAgentActivity } from "../agent/activity-curator.js";
-import { ensureAgentLoaded } from "../agent/agent-loading.js";
-import { startAgentRun, type AgentRunController } from "../agent/agent-prompt.js";
+import { ensureAgentLoaded, type AgentLoaderManager } from "../agent/agent-loading.js";
+import {
+  startAgentRun,
+  takeOverOnceAccepted,
+  type AgentRunController,
+} from "../agent/agent-prompt.js";
 import { resolveCreateAgentTitles } from "../agent/create-agent-title.js";
 import { type BoundCreateAgentCommand, formatProviderModel } from "../agent/create-agent/create.js";
 import type { PersistedWorkspaceRecord } from "../workspace-registry.js";
 import type { CreatePaseoWorktreeWorkflowResult } from "../worktree-session.js";
-import { ScheduleStore } from "./store.js";
-import { setQuotaContinuationPending } from "../agent/quota-continuation-presentation.js";
-import { isCodexCapacityStop } from "../agent/continuation-stop.js";
+import { InvalidScheduleIdError, ScheduleStore } from "./store.js";
+
+export { InvalidScheduleIdError };
 import { computeNextRunAt, validateScheduleCadence } from "./cron.js";
 import { foldFeatureValues } from "../agent/option-controls.js";
 import type {
@@ -65,6 +69,23 @@ function advanceNextRunAtPast(
     next = computeNextRunAt(cadence, next);
   }
   return next;
+}
+
+function nextRunAfterSlot(
+  schedule: StoredSchedule,
+  scheduledFor: string | undefined,
+  now: Date,
+): string | null {
+  // A final slot has no successor until its run limit is raised or cleared.
+  let next: Date;
+  if (schedule.nextRunAt) {
+    next = new Date(schedule.nextRunAt);
+  } else if (scheduledFor) {
+    next = computeNextRunAt(schedule.cadence, new Date(scheduledFor));
+  } else {
+    return null;
+  }
+  return advanceNextRunAtPast(schedule.cadence, next, now).toISOString();
 }
 
 function trimOptionalName(value: string | null | undefined): string | null {
@@ -190,11 +211,6 @@ function completeSchedule(schedule: StoredSchedule, now: Date): StoredSchedule {
   };
 }
 
-function assertPublicSchedule(schedule: StoredSchedule): void {
-  if (schedule.quotaContinuation)
-    throw new Error("Quota continuations are managed automatically; use agent Stop to cancel");
-}
-
 function mergeScheduleCadenceTimezone(
   current: StoredSchedule["cadence"],
   next: StoredSchedule["cadence"],
@@ -253,36 +269,32 @@ type ScheduleAgentManager = Pick<
   | "reloadAgentSession"
   | "reloadStalePluginSession"
   | "tryRunOutOfBand"
-  | "cancelQuotaContinuationForIntent"
   | "hasInFlightRun"
   | "replaceAgentRun"
   | "steerOrReplaceActiveTurn"
   | "streamAgent"
 > &
+  AgentLoaderManager &
   Pick<
     AgentManager,
-    | "createAgentFromRecord"
-    | "getRegisteredProviderIds"
-    | "hydrateTimelineFromProvider"
-    | "resumeAgentFromPersistence"
     | "runAgent"
     | "waitForAgentEvent"
-    | "waitForAgentClose"
-    | "continueQuotaStoppedAgent"
-    | "reportQuotaReloadFailure"
-    | "notifyAgentState"
-    | "usageSession"
     | "setDaemonBackgroundWork"
     | "removeDaemonBackgroundWork"
+    | "supersedePendingResume"
   >;
 
 interface ScheduleWorkspaceCreateInput {
   cwd: string;
   firstAgentContext: FirstAgentContext;
+  caller?: DaemonCaller;
 }
 
-type ScheduleRunnerResult = ScheduleExecutionResult | { quotaDeferred: true };
+import type { Logger } from "pino";
 
+function defaultScheduleCaller(scheduleId: string): DaemonCaller {
+  return { account: SCHEDULE_PLUGIN_ACCOUNT, origin: { scheduleId } };
+}
 export interface ScheduleServiceOptions {
   paseoHome: string;
   logger: Logger;
@@ -297,7 +309,15 @@ export interface ScheduleServiceOptions {
   ) => Promise<CreatePaseoWorktreeWorkflowResult>;
   archiveWorkspace: (workspaceId: string) => Promise<void>;
   now?: () => Date;
-  runner?: (schedule: StoredSchedule, runId: string) => Promise<ScheduleRunnerResult>;
+  runner?: (schedule: StoredSchedule, runId: string) => Promise<ScheduleExecutionResult>;
+}
+
+function createDispatchReadiness() {
+  let resolve!: () => void;
+  const promise = new Promise<void>((ready) => {
+    resolve = ready;
+  });
+  return { promise, resolve };
 }
 
 export class ScheduleService {
@@ -317,13 +337,13 @@ export class ScheduleService {
   private readonly runner: (
     schedule: StoredSchedule,
     runId: string,
-  ) => Promise<ScheduleRunnerResult>;
+  ) => Promise<ScheduleExecutionResult>;
   private readonly runningScheduleIds = new Set<string>();
-  private readonly quotaMutations = new Map<string, Promise<unknown>>();
-  private readonly presentedQuotaAgents = new Map<string, string>();
-  private readonly ownedQuotaAgents = new Set<string>();
   private readonly heartbeatStops = new Map<string, () => Promise<void>>();
   private recovering = false;
+  private recovery: Promise<void> | null = null;
+  private dispatchReady: ReturnType<typeof createDispatchReadiness> | null =
+    createDispatchReadiness();
   private tickTimer: ReturnType<typeof setInterval> | null = null;
 
   constructor(options: ScheduleServiceOptions) {
@@ -340,18 +360,22 @@ export class ScheduleService {
     this.createPaseoWorktreeWorkspace = options.createPaseoWorktreeWorkspace;
     this.archiveWorkspace = options.archiveWorkspace;
     this.now = options.now ?? (() => new Date());
-    this.runner =
-      options.runner ??
-      ((schedule, runId) =>
-        schedule.quotaContinuation
-          ? this.executeQuotaContinuation(schedule)
-          : this.executeSchedule(schedule, runId));
+    this.runner = options.runner ?? ((schedule, runId) => this.executeSchedule(schedule, runId));
   }
 
-  async start(): Promise<void> {
-    if (this.tickTimer) {
-      return;
-    }
+  recover(): Promise<void> {
+    const ready = (this.dispatchReady ??= createDispatchReadiness());
+    return (this.recovery ??= this.recoverSchedules().catch((error) => {
+      if (this.dispatchReady === ready) {
+        this.recovery = null;
+        this.dispatchReady = null;
+        ready.resolve();
+      }
+      throw error;
+    }));
+  }
+
+  private async recoverSchedules(): Promise<void> {
     this.recovering = true;
     try {
       await this.recoverInterruptedRuns();
@@ -360,16 +384,15 @@ export class ScheduleService {
       this.recovering = false;
     }
     for (const schedule of await this.store.list()) {
-      this.rememberQuotaOwnership(schedule);
-      if (
-        schedule.quotaContinuation &&
-        schedule.target.type === "agent" &&
-        schedule.status === "active" &&
-        schedule.nextRunAt !== null
-      ) {
-        this.presentQuotaWork(schedule.target.agentId, schedule.id);
-      }
       this.syncHeartbeat(schedule, "write");
+    }
+  }
+
+  async start(): Promise<void> {
+    const recovery = this.recover();
+    await recovery;
+    if (this.tickTimer || this.recovery !== recovery) {
+      return;
     }
     const timer = setInterval(() => {
       void this.tick().catch((error) => {
@@ -378,15 +401,17 @@ export class ScheduleService {
     }, SCHEDULE_TICK_INTERVAL_MS);
     (timer as unknown as { unref?: () => void }).unref?.();
     this.tickTimer = timer;
+    this.dispatchReady?.resolve();
   }
 
   async stop(): Promise<void> {
+    this.recovery = null;
+    this.dispatchReady?.resolve();
+    this.dispatchReady = null;
     if (this.tickTimer) {
       clearInterval(this.tickTimer);
       this.tickTimer = null;
     }
-    for (const id of this.presentedQuotaAgents.keys()) setQuotaContinuationPending(id, false);
-    this.presentedQuotaAgents.clear();
   }
 
   async create(input: CreateScheduleInput): Promise<StoredSchedule> {
@@ -469,186 +494,7 @@ export class ScheduleService {
   }
 
   async list(): Promise<StoredSchedule[]> {
-    return (await this.store.list()).filter((schedule) => !schedule.quotaContinuation);
-  }
-
-  private async mutateQuota<T>(agentId: string, action: () => Promise<T>): Promise<T> {
-    const previous = this.quotaMutations.get(agentId) ?? Promise.resolve();
-    const next = previous.catch(() => undefined).then(action);
-    this.quotaMutations.set(agentId, next);
-    try {
-      return await next;
-    } finally {
-      if (this.quotaMutations.get(agentId) === next) this.quotaMutations.delete(agentId);
-    }
-  }
-
-  private presentQuotaWork(agentId: string, scheduleId: string | null): void {
-    const wasPending = this.presentedQuotaAgents.has(agentId);
-    if (scheduleId) this.presentedQuotaAgents.set(agentId, scheduleId);
-    else this.presentedQuotaAgents.delete(agentId);
-    if (wasPending === Boolean(scheduleId)) return;
-    setQuotaContinuationPending(agentId, Boolean(scheduleId));
-    this.agentManager.notifyAgentState(agentId);
-  }
-
-  private clearQuotaPresentation(agentId: string, scheduleId: string): void {
-    if (this.presentedQuotaAgents.get(agentId) === scheduleId) this.presentQuotaWork(agentId, null);
-  }
-
-  private rememberQuotaOwnership(schedule: StoredSchedule): void {
-    if (
-      schedule.quotaContinuation &&
-      !schedule.quotaContinuation.cancelled &&
-      schedule.target.type === "agent"
-    )
-      this.ownedQuotaAgents.add(schedule.target.agentId);
-  }
-
-  async cancelQuotaContinuation(agentId: string): Promise<boolean> {
-    if (
-      !this.ownedQuotaAgents.has(agentId) &&
-      !this.presentedQuotaAgents.has(agentId) &&
-      !this.quotaMutations.has(agentId)
-    )
-      return false;
-    return this.mutateQuota(agentId, async () => {
-      const wasPending = this.presentedQuotaAgents.has(agentId);
-      for (const schedule of await this.store.list()) {
-        if (
-          !schedule.quotaContinuation ||
-          schedule.target.type !== "agent" ||
-          schedule.target.agentId !== agentId ||
-          schedule.quotaContinuation.cancelled
-        )
-          continue;
-        await this.store.update(schedule.id, (current) => ({
-          ...completeSchedule(current, this.now()),
-          quotaContinuation: { ...current.quotaContinuation!, cancelled: true },
-        }));
-      }
-      this.ownedQuotaAgents.delete(agentId);
-      this.presentQuotaWork(agentId, null);
-      return wasPending;
-    });
-  }
-
-  async handleQuotaStop(
-    agentId: string,
-    event: Extract<AgentStreamEvent, { type: "turn_failed" }>,
-    lastUserMessageAt: string | null,
-  ): Promise<void> {
-    if (!event.turnId) return;
-    if (isCodexCapacityStop(event)) {
-      await this.armQuotaContinuation({
-        agentId,
-        turnId: this.quotaTurnIdentity(agentId, event.turnId),
-        lastUserMessageAt,
-        resetsAt: this.now().getTime() / 1000,
-        reason: "codex_capacity",
-      });
-      return;
-    }
-    if (event.provider !== "claude") return;
-    if (event.subscriptionLimit?.type === "weekly") {
-      await this.cancelQuotaContinuation(agentId);
-      return;
-    }
-    if (event.subscriptionLimit?.type !== "five_hour") return;
-    await this.armQuotaContinuation({
-      agentId,
-      turnId: this.quotaTurnIdentity(agentId, event.turnId),
-      lastUserMessageAt,
-      resetsAt: event.subscriptionLimit.resetsAt,
-    });
-  }
-
-  private quotaTurnIdentity(agentId: string, turnId: string): string {
-    // Provider turn ordinals restart with their runtime. The existing usage key is unique
-    // per runtime, while a persisted job must distinguish those otherwise equal ordinals.
-    return `${this.agentManager.usageSession(agentId)?.sessionKey ?? agentId}:${turnId}`;
-  }
-
-  async armQuotaContinuation(input: {
-    agentId: string;
-    turnId: string;
-    lastUserMessageAt: string | null;
-    resetsAt: number;
-    reason?: "codex_capacity";
-  }): Promise<StoredSchedule | null> {
-    if (
-      !Number.isFinite(input.resetsAt) ||
-      input.resetsAt <= 0 ||
-      !Number.isFinite(new Date(input.resetsAt * 1000).getTime())
-    )
-      throw new Error("Invalid five-hour reset");
-    return this.mutateQuota(input.agentId, async () => {
-      const record = await this.agentStorage.get(input.agentId);
-      const live = this.agentManager.getAgent(input.agentId);
-      if (
-        !record ||
-        record.archivedAt ||
-        record.provider !== (input.reason === "codex_capacity" ? "codex" : "claude") ||
-        (record.lastUserMessageAt ?? null) !== input.lastUserMessageAt ||
-        (live && (live.lastUserMessageAt?.toISOString() ?? null) !== input.lastUserMessageAt) ||
-        this.agentManager.hasInFlightRun(input.agentId)
-      )
-        return null;
-      const schedules = (await this.store.list()).filter(
-        (s) =>
-          s.quotaContinuation && s.target.type === "agent" && s.target.agentId === input.agentId,
-      );
-      const duplicate = schedules.find((s) => s.quotaContinuation?.turnId === input.turnId);
-      if (duplicate) {
-        this.rememberQuotaOwnership(duplicate);
-        return duplicate;
-      }
-      const previous = schedules.find((s) => s.quotaContinuation?.deliveredTurnId === input.turnId);
-      if (previous?.quotaContinuation?.cancelled) return null;
-      const attempt = previous ? previous.quotaContinuation!.attempt + 1 : 0;
-      if (attempt > 2) {
-        this.logger.warn(
-          { agentId: input.agentId, turnId: input.turnId },
-          "Automatic continuation retry limit reached; resume manually",
-        );
-        return null;
-      }
-      for (const schedule of schedules.filter((s) => s.status !== "completed")) {
-        await this.store.update(schedule.id, (current) => completeSchedule(current, this.now()));
-      }
-      const created = await this.store.create({
-        ...this.buildScheduleRecord(
-          {
-            prompt: "Resume interrupted task",
-            cadence: { type: "every", everyMs: 1000 },
-            target: { type: "agent", agentId: input.agentId },
-            maxRuns: 1,
-          },
-          {
-            name: null,
-            prompt: "Resume interrupted task",
-            target: { type: "agent", agentId: input.agentId },
-          },
-        ),
-        nextRunAt: new Date(
-          input.resetsAt * 1000 +
-            (input.reason === "codex_capacity" ? 60_000 * 2 ** attempt : 5000),
-        ).toISOString(),
-        quotaContinuation: {
-          reason: input.reason,
-          turnId: input.turnId,
-          lastUserMessageAt: input.lastUserMessageAt,
-          attempt,
-        },
-      });
-      this.rememberQuotaOwnership(created);
-      this.logger.info(
-        { agentId: input.agentId, scheduleId: created.id, nextRunAt: created.nextRunAt, attempt },
-        "Interrupted task continuation scheduled",
-      );
-      this.presentQuotaWork(input.agentId, created.id);
-      return created;
-    });
+    return this.store.list();
   }
 
   async inspect(id: string): Promise<StoredSchedule> {
@@ -663,7 +509,6 @@ export class ScheduleService {
 
   async pause(id: string): Promise<StoredSchedule> {
     const paused = await this.store.update(id, (schedule) => {
-      assertPublicSchedule(schedule);
       if (schedule.status === "completed") {
         throw new ScheduleStateConflictError(`Schedule ${id} is already completed`);
       }
@@ -684,7 +529,6 @@ export class ScheduleService {
 
   async resume(id: string): Promise<StoredSchedule> {
     const resumed = await this.store.update(id, (schedule) => {
-      assertPublicSchedule(schedule);
       if (schedule.status === "completed") {
         throw new ScheduleStateConflictError(`Schedule ${id} is already completed`);
       }
@@ -705,7 +549,6 @@ export class ScheduleService {
 
   async update(input: UpdateScheduleInput): Promise<StoredSchedule> {
     const next = await this.store.update(input.id, async (schedule) => {
-      assertPublicSchedule(schedule);
       const now = this.now();
       let updated: StoredSchedule = schedule;
 
@@ -750,13 +593,11 @@ export class ScheduleService {
   }
 
   async delete(id: string): Promise<void> {
-    const schedule = await this.store.get(id);
-    if (schedule) assertPublicSchedule(schedule);
     await this.store.delete(id);
   }
 
   private syncHeartbeat(schedule: StoredSchedule, change: "write" | "delete"): void {
-    if (schedule.quotaContinuation || schedule.target.type !== "agent") {
+    if (schedule.target.type !== "agent") {
       return;
     }
     const { agentId } = schedule.target;
@@ -799,7 +640,6 @@ export class ScheduleService {
   }
 
   async completeForAgent(agentId: string): Promise<number> {
-    await this.cancelQuotaContinuation(agentId);
     const now = this.now();
     const schedules = await this.store.list();
     const matches = schedules.filter(
@@ -851,8 +691,12 @@ export class ScheduleService {
   }
 
   async runOnce(id: string): Promise<StoredSchedule> {
+    const ready = this.dispatchReady;
+    await ready?.promise;
+    if (!this.tickTimer || this.dispatchReady !== ready) {
+      throw new Error("Schedule service stopped before dispatch");
+    }
     const schedule = await this.inspect(id);
-    assertPublicSchedule(schedule);
     if (schedule.status === "completed") {
       throw new ScheduleStateConflictError(`Schedule ${id} is already completed`);
     }
@@ -865,7 +709,7 @@ export class ScheduleService {
 
   async tick(): Promise<void> {
     const now = this.now();
-    const schedules = await this.store.list();
+    const schedules = await this.store.listActive();
     for (const schedule of schedules) {
       if (schedule.status !== "active" || !schedule.nextRunAt) {
         continue;
@@ -944,24 +788,18 @@ export class ScheduleService {
       }
 
       if (
-        (runningIndex !== -1 || (!updated.quotaContinuation && updated.status === "active")) &&
+        (updated.status === "active" || runningIndex !== -1) &&
         shouldCompleteSchedule(updated, now)
       ) {
         return completeSchedule(updated, now);
       }
 
-      if (
-        !updated.quotaContinuation &&
-        updated.status === "active" &&
-        updated.nextRunAt &&
-        new Date(updated.nextRunAt).getTime() <= now.getTime()
-      ) {
-        let nextRunAt = computeNextRunAt(updated.cadence, new Date(updated.nextRunAt));
-        while (nextRunAt.getTime() <= now.getTime()) {
-          nextRunAt = computeNextRunAt(updated.cadence, nextRunAt);
+      if (updated.status === "active") {
+        const nextRunAt = nextRunAfterSlot(updated, updated.runs.at(-1)?.scheduledFor, now);
+        if (nextRunAt && nextRunAt !== updated.nextRunAt) {
+          updated.nextRunAt = nextRunAt;
+          dirty = true;
         }
-        updated = { ...updated, nextRunAt: nextRunAt.toISOString() };
-        dirty = true;
       }
 
       if (dirty) {
@@ -1017,7 +855,6 @@ export class ScheduleService {
     options?: { manual?: boolean },
   ): Promise<void> {
     const manual = options?.manual === true;
-    let deferred = false;
     // Reserve before store I/O; persisted history cannot prove a run is still alive.
     this.runningScheduleIds.add(schedule.id);
     try {
@@ -1043,14 +880,9 @@ export class ScheduleService {
         }
         ({ schedule: scheduleWithRun, runId } = claimed);
       }
-      this.rememberQuotaOwnership(scheduleWithRun);
 
       try {
         const result = await this.runner(scheduleWithRun, runId);
-        if ("quotaDeferred" in result) {
-          deferred = await this.releaseBusyQuotaClaim({ schedule: scheduleWithRun, runId });
-          return;
-        }
         await this.finishRun({
           scheduleId: schedule.id,
           runId,
@@ -1075,37 +907,7 @@ export class ScheduleService {
       }
     } finally {
       this.runningScheduleIds.delete(schedule.id);
-      if (!deferred && schedule.quotaContinuation && schedule.target.type === "agent")
-        this.clearQuotaPresentation(schedule.target.agentId, schedule.id);
     }
-  }
-
-  private async releaseBusyQuotaClaim({
-    schedule,
-    runId,
-  }: {
-    schedule: StoredSchedule;
-    runId: string;
-  }): Promise<boolean> {
-    if (!schedule.quotaContinuation || schedule.target.type !== "agent")
-      throw new Error("Only quota continuation admission can be deferred");
-    const agentId = schedule.target.agentId;
-    return this.mutateQuota(agentId, async () => {
-      const updated = await this.store.update(schedule.id, (current) => {
-        const run = current.runs.find((entry) => entry.id === runId)!;
-        // Admission proved that no prompt was sent. Release this reservation, not an
-        // uncertain delivery claim recovered after a crash, and preserve concurrent Stop.
-        return {
-          ...current,
-          nextRunAt: current.status === "active" ? run.scheduledFor : current.nextRunAt,
-          runs: current.runs.filter((entry) => entry.id !== runId),
-          updatedAt: this.now().toISOString(),
-        };
-      });
-      if (updated?.status !== "active") return false;
-      this.presentQuotaWork(agentId, schedule.id);
-      return true;
-    });
   }
 
   private async claimDueRun(
@@ -1220,16 +1022,11 @@ export class ScheduleService {
           nextRunAt: null,
         };
       } else {
-        // A final slot has no successor until its run limit is raised or cleared.
         // Every runner invocation has a recorded run with this id.
         const finishedRun = completedRuns.find((run) => run.id === params.runId)!;
-        const nextRunAt = updated.nextRunAt
-          ? new Date(updated.nextRunAt)
-          : computeNextRunAt(updated.cadence, new Date(finishedRun.scheduledFor));
-        // Move an overdue cursor past a long run without advancing a future one twice.
         updated = {
           ...updated,
-          nextRunAt: advanceNextRunAtPast(updated.cadence, nextRunAt, now).toISOString(),
+          nextRunAt: nextRunAfterSlot(updated, finishedRun.scheduledFor, now),
         };
       }
 
@@ -1259,72 +1056,6 @@ export class ScheduleService {
     requireSchedule(updatedSchedule, params.scheduleId);
   }
 
-  private async executeQuotaContinuation(schedule: StoredSchedule): Promise<ScheduleRunnerResult> {
-    if (!schedule.quotaContinuation || schedule.target.type !== "agent")
-      throw new Error("Invalid quota continuation target");
-    const agentId = schedule.target.agentId;
-    const record = await this.agentStorage.get(agentId);
-    if (!record || record.archivedAt)
-      throw new ScheduleTargetGoneError(`Quota-stopped agent ${agentId} is unavailable`);
-    const provider = schedule.quotaContinuation.reason === "codex_capacity" ? "codex" : "claude";
-    if (record.provider !== provider) return { agentId, output: "Continuation provider changed" };
-    try {
-      await ensureAgentLoaded(agentId, {
-        agentManager: this.agentManager,
-        agentStorage: this.agentStorage,
-        logger: this.logger,
-      });
-    } catch (error) {
-      try {
-        await this.agentManager.reportQuotaReloadFailure(
-          agentId,
-          schedule.quotaContinuation.lastUserMessageAt,
-          error,
-        );
-      } catch (reportError) {
-        this.logger.error(
-          { err: reportError, agentId },
-          "Failed to persist quota reload attention",
-        );
-      }
-      throw error;
-    }
-    const accepted = await this.agentManager.continueQuotaStoppedAgent(
-      agentId,
-      schedule.quotaContinuation.lastUserMessageAt,
-      async () => {
-        const current = await this.store.get(schedule.id);
-        const stored = await this.agentStorage.get(agentId);
-        const eligible =
-          current?.status === "active" &&
-          !current.quotaContinuation?.cancelled &&
-          !!stored &&
-          !stored.archivedAt;
-        // The durable claim has consumed nextRunAt; actual run state now owns attention.
-        if (eligible) this.clearQuotaPresentation(agentId, schedule.id);
-        return eligible;
-      },
-      async (turnId) => {
-        await this.store.update(schedule.id, (current) => ({
-          ...current,
-          quotaContinuation: {
-            ...current.quotaContinuation!,
-            deliveredTurnId: this.quotaTurnIdentity(agentId, turnId),
-          },
-        }));
-      },
-    );
-    if (accepted === "busy") return { quotaDeferred: true };
-    this.logger.info(
-      { agentId, scheduleId: schedule.id, accepted },
-      "Interrupted task continuation admission completed",
-    );
-    return {
-      agentId,
-      output: accepted ? "Continuation delivered" : "Continuation cancelled or superseded",
-    };
-  }
-
   private async executeSchedule(
     schedule: StoredSchedule,
     runId: string,
@@ -1339,17 +1070,25 @@ export class ScheduleService {
         throw new ScheduleTargetGoneError(`Agent ${schedule.target.agentId} is archived`);
       }
 
+      const caller = defaultScheduleCaller(schedule.id);
       const agent = await ensureAgentLoaded(schedule.target.agentId, {
         agentManager: this.agentManager,
         agentStorage: this.agentStorage,
+        caller,
         logger: this.logger,
       });
       if (this.agentManager.hasInFlightRun(agent.id)) {
         throw new Error(`Agent ${agent.id} already has an active run`);
       }
-      await startAgentRun(this.agentManager, agent.id, wrappedPrompt, this.logger, {
+      const result = await startAgentRun(this.agentManager, agent.id, wrappedPrompt, this.logger, {
         replaceRunning: true,
         activeTurnBehavior: "steer",
+        caller,
+      });
+      void takeOverOnceAccepted({
+        prompt: wrappedPrompt,
+        result,
+        takeOver: () => this.agentManager.supersedePendingResume(agent.id),
       });
       const waitResult = await this.agentManager.waitForAgentEvent(agent.id, {
         waitForActive: true,
@@ -1375,10 +1114,11 @@ export class ScheduleService {
       throw new Error(`Schedule ${schedule.id} target changed during execution`);
     }
     await this.assertNewAgentCwdDirectory(config.cwd);
+    const caller = defaultScheduleCaller(schedule.id);
     let workspace: PersistedWorkspaceRecord | null = null;
     let agentId: string | null = null;
     try {
-      workspace = await this.createScheduleRunWorkspace(config, schedule.prompt);
+      workspace = await this.createScheduleRunWorkspace(config, schedule.prompt, caller);
       await this.recordRunWorkspace({
         scheduleId: schedule.id,
         runId,
@@ -1401,7 +1141,8 @@ export class ScheduleService {
         thinking: config.thinkingOptionId,
         unattended: true,
         promptFailure: "return-error",
-        notifyOnFinish: false,
+        subscribe: false,
+        caller,
       });
       const agent = created.snapshot;
       agentId = agent.id;
@@ -1414,7 +1155,7 @@ export class ScheduleService {
       if (created.initialPromptError) {
         throw created.initialPromptError;
       }
-      const result = await this.agentManager.runAgent(agent.id, schedule.prompt);
+      const result = await this.agentManager.runAgent(agent.id, schedule.prompt, { caller });
       const waitResult = await this.agentManager.waitForAgentEvent(agent.id, {
         waitForActive: true,
       });
@@ -1462,14 +1203,16 @@ export class ScheduleService {
   private async createScheduleRunWorkspace(
     config: Extract<ScheduleTarget, { type: "new-agent" }>["config"],
     prompt: string,
+    caller: DaemonCaller,
   ): Promise<PersistedWorkspaceRecord> {
     const firstAgentContext = { prompt };
     switch (config.isolation ?? "local") {
       case "local":
-        return this.createDirectoryWorkspace({ cwd: config.cwd, firstAgentContext });
+        return this.createDirectoryWorkspace({ cwd: config.cwd, firstAgentContext, caller });
       case "worktree":
-        return (await this.createPaseoWorktreeWorkspace({ cwd: config.cwd, firstAgentContext }))
-          .workspace;
+        return (
+          await this.createPaseoWorktreeWorkspace({ cwd: config.cwd, firstAgentContext, caller })
+        ).workspace;
     }
   }
 

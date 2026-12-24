@@ -2,7 +2,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { expect, test, vi } from "vitest";
+import { expect, test } from "vitest";
 
 import { createTestLogger } from "../../../test-utils/test-logger.js";
 import { AgentManager, type AgentManagerEvent } from "../agent-manager.js";
@@ -22,11 +22,9 @@ import {
 const logger = createTestLogger();
 
 interface PendingPlanLifecycle {
-  canStopRuntime(): Promise<boolean | undefined>;
   close(): Promise<void>;
   crashDuringActiveTurn(): Promise<void>;
   expectCanceledPlan(): void;
-  expectRuntimeAlive(): void;
 }
 
 async function withPendingPlan(
@@ -62,8 +60,6 @@ async function withPendingPlan(
     expect(request).toBeDefined();
     await runScenario({
       close: () => session.close(),
-      canStopRuntime: async () => session.canStopRuntime?.(),
-      expectRuntimeAlive: () => expect(appServer.child.stdin.writable).toBe(true),
       async crashDuringActiveTurn() {
         appServer.startsTurn({ threadId: "thread-1", turnId: "autonomous-turn" });
         await expect
@@ -106,6 +102,16 @@ test("an active provider crash retains a canceled pending plan", async () => {
   });
 });
 
+function spawnFromQueue(servers: FakeCodexAppServer[]) {
+  return async () => {
+    const server = servers.shift();
+    if (!server) {
+      throw new Error("No fake Codex app-server available");
+    }
+    return server.child;
+  };
+}
+
 class ProcessExitCodexClient extends CodexAppServerAgentClient implements AgentClient {
   constructor(private readonly appServers: FakeCodexAppServer[]) {
     super(logger);
@@ -123,13 +129,7 @@ class ProcessExitCodexClient extends CodexAppServerAgentClient implements AgentC
       config,
       null,
       logger,
-      async () => {
-        const appServer = this.appServers.shift();
-        if (!appServer) {
-          throw new Error("No fake Codex app-server available");
-        }
-        return appServer.child;
-      },
+      spawnFromQueue(this.appServers),
       {},
       false,
       false,
@@ -695,196 +695,67 @@ test("session close disposes a provider that arrives from an in-flight reconnect
   }
 });
 
-test("permits closing an idle runtime while preserving its resumable thread and settings", async () => {
-  const first = createFakeCodexAppServer({ "thread/settings/update": () => ({}) });
-  const second = createFakeCodexAppServer();
-  const session = await new ProcessExitCodexClient([first]).createSession({
-    provider: "codex",
-    cwd: process.cwd(),
-    modeId: "auto",
+test("a prompt prepared across a Codex exit cannot start on a reconnecting client", async () => {
+  async function completeNextTurn(server: FakeCodexAppServer) {
+    const start = await server.waitForTurnStart();
+    const threadId = String(start.threadId);
+    server.startsTurn({ threadId, turnId: "fake-turn-1" });
+    server.completeTurn({ threadId });
+  }
+
+  const workdir = mkdtempSync(join(tmpdir(), "codex-reconnect-"));
+  const original = createFakeCodexAppServer();
+  const models = Promise.withResolvers<void>();
+  const replacement = createFakeCodexAppServer({
+    "model/list": async () => {
+      await models.promise;
+      throw new Error("reconnect failed");
+    },
   });
-  let resumed: CodexAppServerAgentSession | undefined;
-  try {
-    const initial = session.run("first");
-    await first.waitForTurnStart();
-    first.startsTurn({ threadId: "thread-1", turnId: "native-first" });
-    expect(await session.canStopRuntime?.()).toBe(false);
-    first.completeTurn();
-    await initial;
-    expect(await session.canStopRuntime?.()).toBe(true);
-    await session.setThinkingOption?.("high");
-    await session.setModel?.("gpt-5.4");
-    await session.setMode?.("read-only");
-    const handle = await session.describePersistence();
-    const info = await session.getRuntimeInfo();
-    await session.close();
-    resumed = new CodexAppServerAgentSession(
-      {
-        provider: "codex",
-        cwd: process.cwd(),
-        model: info.model!,
-        modeId: info.modeId!,
-        thinkingOptionId: info.thinkingOptionId!,
+  const recovered = createFakeCodexAppServer();
+  const servers = [original, replacement, recovered];
+  const preparing = Promise.withResolvers<void>();
+  const resume = Promise.withResolvers<void>();
+  const session = new CodexAppServerAgentSession(
+    { provider: "codex", cwd: workdir, modeId: "auto", model: "gpt-5.4" },
+    null,
+    logger,
+    spawnFromQueue(servers),
+    {
+      async resolveSlashCommandInvocation(prompt) {
+        if (typeof prompt !== "string") {
+          preparing.resolve();
+          await resume.promise;
+        }
+        return null;
       },
-      handle,
-      logger,
-      async () => second.child,
-      {},
-      false,
-      false,
-      false,
-      undefined,
-      "interactive",
-      false,
-    );
-    const run = resumed.run("second");
-    const turn = await second.waitForTurnStart();
-    expect(turn).toMatchObject({ threadId: "thread-1", model: "gpt-5.4", effort: "high" });
-    second.startsTurn({ threadId: "thread-1", turnId: "native-second" });
-    second.completeTurn();
-    await run;
-    expect(second.requests().some((request) => request.method === "thread/items/list")).toBe(false);
-  } finally {
-    await session.close();
-    await resumed?.close();
-  }
-});
-
-test("keeps a completed parent's runtime while its native child is running", async () => {
-  const appServer = createFakeCodexAppServer();
-  const stopped = vi.spyOn(appServer.child, "kill");
-  const session = await new ProcessExitCodexClient([appServer]).createSession({
-    provider: "codex",
-    cwd: process.cwd(),
-    modeId: "auto",
-  });
+    },
+  );
   try {
-    const run = session.run("delegate");
-    await appServer.waitForTurnStart();
-    appServer.startsTurn({ threadId: "thread-1", turnId: "parent-turn" });
-    appServer.startsSubAgent({
-      callId: "spawn",
-      threadId: "child",
-      agentPath: "worker",
-      parentThreadId: "thread-1",
-    });
-    appServer.startsTurn({ threadId: "child", turnId: "child-turn" });
-    appServer.completeTurn({ threadId: "thread-1" });
-    await run;
-    expect(await session.canStopRuntime?.()).toBe(false);
-    expect(stopped).not.toHaveBeenCalled();
-    appServer.completeTurn({ threadId: "child" });
-    expect(await session.canStopRuntime?.()).toBe(true);
+    const initial = session.run("hello");
+    await completeNextTurn(original);
+    await initial;
+
+    const start = session.startTurn([{ type: "image", mimeType: "image/png", data: "YWJj" }]);
+    await preparing.promise;
+    original.child.emit("exit", 17, null);
+    const commands = expect(session.listCommands()).rejects.toThrow("reconnect failed");
+    await replacement.waitForRequest("model/list");
+    resume.resolve();
+    const [outcome] = await Promise.allSettled([start]);
+    models.resolve();
+    await commands;
+    expect(outcome.status).toBe("rejected");
+    expect(replacement.requests()).not.toContainEqual(
+      expect.objectContaining({ method: "turn/start" }),
+    );
+
+    const retry = session.run("retry");
+    await completeNextTurn(recovered);
+    await retry;
   } finally {
+    models.resolve();
     await session.close();
+    rmSync(workdir, { recursive: true, force: true });
   }
 });
-
-test.each(["beginsSubAgentActivity", "completesSubAgentActivity"] as const)(
-  "releases an idle parent after %s targets the parent itself",
-  async (emitActivity) => {
-    const appServer = createFakeCodexAppServer();
-    const stopped = vi.spyOn(appServer.child, "kill");
-    const session = await new ProcessExitCodexClient([appServer]).createSession({
-      provider: "codex",
-      cwd: process.cwd(),
-      modeId: "auto",
-    });
-    try {
-      const run = session.run("delegate");
-      await appServer.waitForTurnStart();
-      appServer.startsTurn({ threadId: "thread-1", turnId: "parent-turn" });
-      appServer.startsSubAgent({ callId: "spawn", threadId: "child", agentPath: "worker" });
-      appServer.startsTurn({ threadId: "child", turnId: "child-turn" });
-      appServer[emitActivity]({
-        callId: "message-to-parent",
-        threadId: "thread-1",
-        agentPath: "/root",
-        kind: "interacted",
-        parentThreadId: "child",
-      });
-      appServer.completeTurn({ threadId: "thread-1" });
-      await run;
-      expect(await session.canStopRuntime?.()).toBe(false);
-      expect(stopped).not.toHaveBeenCalled();
-      appServer.completeTurn({ threadId: "child" });
-      expect(await session.canStopRuntime?.()).toBe(true);
-    } finally {
-      await session.close();
-    }
-  },
-);
-
-test("pending plan approvals veto runtime collection", async () => {
-  await withPendingPlan(async (plan) => {
-    expect(await plan.canStopRuntime()).toBe(false);
-    plan.expectRuntimeAlive();
-    await plan.close();
-    plan.expectCanceledPlan();
-  });
-});
-
-test.each(["child", "goal", "child goal", "unknown child goal", "terminal", "child terminal"])(
-  "keeps native %s work even when absent from the display window",
-  async (kind) => {
-    let busy = true;
-    const appServer = createFakeCodexAppServer({
-      "thread/backgroundTerminals/list": (params) => ({
-        data:
-          busy &&
-          kind.includes("terminal") &&
-          (params as { threadId: string }).threadId ===
-            (kind.includes("child") ? "old-child" : "thread-1")
-            ? [{ processId: "running-job" }]
-            : [],
-        nextCursor: null,
-      }),
-      "thread/loaded/list": () => ({
-        data: kind.includes("child") ? ["thread-1", "old-child"] : ["thread-1"],
-      }),
-      "thread/read": (params) => ({
-        thread: {
-          status: {
-            type:
-              busy && kind === "child" && (params as { threadId: string }).threadId === "old-child"
-                ? "active"
-                : "idle",
-          },
-          turns: [],
-        },
-      }),
-      "thread/goal/get": (params) => ({
-        goal:
-          busy &&
-          (params as { threadId: string }).threadId ===
-            (kind.includes("child") ? "old-child" : "thread-1")
-            ? { status: kind.startsWith("unknown") ? "unknown" : "active" }
-            : null,
-      }),
-    });
-    const stopped = vi.spyOn(appServer.child, "kill");
-    const session = new CodexAppServerAgentSession(
-      { provider: "codex", cwd: process.cwd(), modeId: "auto" },
-      null,
-      logger,
-      async () => appServer.child,
-      {},
-      false,
-      kind.includes("goal"),
-    );
-    try {
-      await session.connect();
-      const run = session.run("work");
-      await appServer.waitForTurnStart();
-      appServer.startsTurn({ threadId: "thread-1" });
-      appServer.completeTurn();
-      await run;
-      expect(await session.canStopRuntime?.()).toBe(false);
-      expect(stopped).not.toHaveBeenCalled();
-      busy = false;
-      expect(await session.canStopRuntime?.()).toBe(true);
-    } finally {
-      await session.close();
-    }
-  },
-);

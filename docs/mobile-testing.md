@@ -123,11 +123,27 @@ and its Claude provider available. Set `PASEO_COMPOSER_KEYBOARD_SERVER_ID`,
 `_AGENT_ID` (an idle mock chat), and `_WORKSPACE_ID` (its workspace); `_DEVICE`,
 `_SESSION`, and `_DRAFT_ID` are optional. Artifacts go to
 `.dev/agent-device-artifacts/composer-keyboard-ios`.
+Set `_SCENARIO=send` with an idle mock chat, an empty composer and the keyboard
+closed. Set `_METRO_PORT` to the app's Metro port (default 8082). The test queues
+Send while Hermes is busy and checks that both the chat and the composer return
+to their original positions after a multiline draft clears.
+
 With a Codex draft selected, set `_SCENARIO=growth` on a 402pt-wide iPhone to
 check live wrapping, shrinking, the 12pt anchor gap, and command insertion. Set
 `_SCENARIO=previews` on an SE-sized iPhone to check long and short descriptions
 under an eight-line draft, selection with the keyboard shown and hidden, and
-file mentions. These scenarios only need `_SERVER_ID` and `_WORKSPACE_ID`;
+file mentions. Set `_SCENARIO=controls` to tap the attach button and the model
+selector with a 3pt drag while the keyboard is open, then check that a wide
+layout's model popover clears both the trigger and the keyboard. Run it on an
+iPhone and on the iPhone Duo unfolded. Set `_SCENARIO=fullscreen` to toggle an
+eight-line draft in and out of fullscreen with the keyboard open, on a workspace
+draft tab and on New workspace. Every toggle must keep the keyboard, fullscreen
+must cover the screen behind the keyboard with Send above it, and exit must
+return the composer to its resting place. It then records the screen through
+eight toggles and fails if any frame draws Send anywhere but its inline or its
+fullscreen place; snapshots are a second apart and cannot see one wrong frame.
+The recording needs `ffmpeg` on the PATH and reads the booted simulator unless
+`_UDID` is set. These scenarios only need `_SERVER_ID` and `_WORKSPACE_ID`;
 `_UDID` selects an exact simulator and `_ARTIFACTS_DIR` overrides the output path.
 
 The Android sidebar scroll-retention flow requires a connected host with enough
@@ -149,6 +165,16 @@ Pass this checkout's Metro port so the debug app uses the intended bundle.
 For iOS, compare the scrolled row's screen bounds and screenshots across reopening.
 Agent Device's iOS visibility lookup includes offscreen scroll descendants, so
 its `assertNotVisible` cannot establish the starting scroll position for this flow.
+
+To check that a tap on a sidebar section header's label folds the section on Android, open the
+phone sidebar with Pinned, Workspaces and any Plugins expanded and their headers on screen, then run:
+
+```bash
+ANDROID_SERIAL=emulator-5554 node packages/app/e2e/mobile/sidebar-section-header/android.mjs
+```
+
+It taps each label, then each bar's empty middle, folding every section and opening it again. A
+browser test cannot catch this: web honours `pointerEvents` on text and Android does not.
 
 On a Play-image emulator, disable Gmail and Calendar first. Their welcome
 screens launch on their own, take input focus, and the run fails with
@@ -193,15 +219,15 @@ Use `testID` or `nativeID` on components, then target with `id:` in flows. Prefe
 
 ```tsx
 // Component
-<Pressable testID="sidebar-sessions" onPress={onPress}>
+<Pressable testID="sidebar-schedules" onPress={onPress}>
 ```
 
 ```yaml
 # Flow
 - tapOn:
-    id: "sidebar-sessions"
+    id: "sidebar-schedules"
 - assertVisible:
-    id: "sidebar-sessions"
+    id: "sidebar-schedules"
 ```
 
 ### Conditional steps
@@ -212,7 +238,7 @@ Use `runFlow:when:visible` for steps that should only execute when a specific el
 - runFlow:
     when:
       visible:
-        id: "sidebar-sessions"
+        id: "sidebar-schedules"
     commands:
       - swipe:
           direction: LEFT
@@ -262,7 +288,7 @@ Two reusable flows handle Expo dev client screens after launch:
 
 ### Reach the composer
 
-`flows/land-in-chat.yaml` is the canonical "get into a chat" primitive. It `clearState`s, runs `launch.yaml`, taps the welcome screen's direct-connection option, types `127.0.0.1:6767`, submits, and waits for `message-input-root`. Compose any composer-level fixture on top of it:
+`flows/land-in-chat.yaml` is the canonical "get into a chat" primitive. It `clearState`s, runs `launch.yaml`, taps Connect manually on the welcome screen and then Direct connection, types `127.0.0.1:6767`, submits, and waits for `message-input-root`. Compose any composer-level fixture on top of it:
 
 ```yaml
 appId: sh.paseo

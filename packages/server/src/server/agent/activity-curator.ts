@@ -10,7 +10,7 @@ import { projectTimelineRows, selectItemsByProjectedLimit } from "./timeline-pro
 const DEFAULT_MAX_ITEMS = 0;
 const MAX_TOOL_INPUT_CHARS = 400;
 const MAX_TOOL_SUMMARY_CHARS = 200;
-const MAX_FORK_CONTEXT_CHARS = 100_000;
+export const MAX_FORK_CONTEXT_CHARS = 100_000;
 const MAX_FORK_METADATA_CHARS = 1_000;
 const FORK_HISTORY_OMITTED = "[Earlier chat history omitted]\n";
 // A fork copies only these kinds.
@@ -21,13 +21,14 @@ const FORK_CONTEXT_KINDS: readonly AgentTimelineItem["type"][] = [
 ];
 
 interface ActivityCuratorOptions {
+  includeErrorNotifications?: boolean;
   maxItems?: number;
   labelAssistantMessages?: boolean;
   includeKinds?: readonly AgentTimelineItem["type"][];
   includeExternalToolInput?: boolean;
 }
 
-interface ActivityEntry {
+export interface ActivityEntry {
   text: string;
 }
 
@@ -87,7 +88,9 @@ function inputFromUnknownDetail(
   return detail.type === "unknown" ? detail.input : undefined;
 }
 
-function projectForCuration(items: readonly AgentTimelineItem[]): AgentTimelineItem[] {
+export function projectAgentActivityItems(
+  items: readonly AgentTimelineItem[],
+): AgentTimelineItem[] {
   const rows = items.map((item, index) => ({
     seq: index + 1,
     timestamp: "",
@@ -97,6 +100,12 @@ function projectForCuration(items: readonly AgentTimelineItem[]): AgentTimelineI
 }
 
 function shouldIncludeItem(item: AgentTimelineItem, options?: ActivityCuratorOptions): boolean {
+  if (
+    item.type === "notification" &&
+    (!options?.includeErrorNotifications || item.level !== "error")
+  ) {
+    return false;
+  }
   if (!options?.includeKinds) {
     return true;
   }
@@ -110,6 +119,7 @@ function formatToolCallEntry(
   const inputJson = formatToolInputJson(inputFromUnknownDetail(item.detail));
   const display = buildToolCallDisplayModel({
     name: item.name,
+    mcp: item.mcp,
     status: item.status,
     error: item.error,
     detail: item.detail,
@@ -119,7 +129,7 @@ function formatToolCallEntry(
   const summary = formatToolSummary(display.summary);
   if (
     (options?.includeExternalToolInput ?? true) &&
-    isLikelyExternalToolName(item.name) &&
+    (item.mcp !== undefined || isLikelyExternalToolName(item.name)) &&
     inputJson
   ) {
     return activityEntry(`[${displayName}] ${inputJson}`);
@@ -136,7 +146,7 @@ function appendToolCallEntries(
   entries: ActivityEntry[],
   item: ToolCallTimelineItem,
   options?: ActivityCuratorOptions,
-): void {
+) {
   if (item.agentMessage?.event === "message") {
     const sender = item.agentMessage.sender;
     entries.push(activityEntry(`[Message received] ${sender.title ?? sender.id}`));
@@ -146,13 +156,12 @@ function appendToolCallEntries(
   const legacy = item.agentMessage ? legacyAgentNotificationToolCall(item.agentMessage) : null;
   const call = legacy ? { ...item, ...legacy } : item;
   entries.push(formatToolCallEntry(call, options));
-  if (call.detail.type === "sub_agent") appendBody(entries, call.detail.log);
   // A prompt the daemon delivered is read in full, like a person's prompt.
   if (isTimelineTurnTrigger(call) && call.detail.type === "plain_text")
     appendBody(entries, call.detail.text);
 }
 
-function curateProjectedActivityEntries(
+export function curateProjectedActivityEntries(
   items: readonly AgentTimelineItem[],
   options?: ActivityCuratorOptions,
 ): ActivityEntry[] {
@@ -189,11 +198,18 @@ function curateProjectedActivityEntries(
           entries.push(activityEntry(text));
         }
         break;
+      case "notification":
       case "error":
         entries.push(activityEntry(`[Error] ${item.message}`));
         break;
       case "compaction":
-        entries.push(activityEntry("[Compacted]"));
+        // A compaction opens a marker when it starts and closes it when it ends.
+        if (item.status === "completed") entries.push(activityEntry("[Compacted]"));
+        break;
+      case "provider_switch":
+        entries.push(
+          activityEntry(`[Switched provider: ${item.fromProvider} -> ${item.toProvider}]`),
+        );
         break;
     }
   }
@@ -205,7 +221,7 @@ function curateAgentActivityEntries(
   timeline: AgentTimelineItem[],
   options?: ActivityCuratorOptions,
 ): ActivityEntry[] {
-  const collapsed = projectForCuration(timeline);
+  const collapsed = projectAgentActivityItems(timeline);
   return curateProjectedActivityEntries(collapsed, options);
 }
 
@@ -302,13 +318,7 @@ function selectForkContextRows(input: {
  * still running.
  */
 function toolCallAtCheckpoint(item: ToolCallTimelineItem): ToolCallTimelineItem {
-  return {
-    ...item,
-    status: "running",
-    error: null,
-    // A folded child log may contain output produced after the fork boundary.
-    detail: item.detail.type === "sub_agent" ? { ...item.detail, log: "" } : item.detail,
-  };
+  return { ...item, status: "running", error: null };
 }
 
 function trimContextMetadata(value: string | null | undefined): string | null {
