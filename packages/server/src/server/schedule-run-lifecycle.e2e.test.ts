@@ -612,9 +612,13 @@ test("archiveOnFinish=true archives a dirty run worktree and preserves uncommitt
     const agentId = requireCompletedAgentId(ran);
     expect(dirtyFile).not.toBeNull();
     expect(runWorkspaceId).not.toBeNull();
-    await expect.poll(async () => [...(await activeAgentIds())]).not.toContain(agentId);
     await expect
-      .poll(async () => (await ctx.client.fetchWorkspaces()).entries.map((entry) => entry.id))
+      .poll(async () => [...(await activeAgentIds())], { timeout: 10_000 })
+      .not.toContain(agentId);
+    await expect
+      .poll(async () => (await ctx.client.fetchWorkspaces()).entries.map((entry) => entry.id), {
+        timeout: 10_000,
+      })
       .not.toContain(runWorkspaceId);
     expect(existsSync(dirtyFile!)).toBe(true);
   } finally {

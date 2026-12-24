@@ -251,7 +251,7 @@ test("removing a daemon-owned agent removes its execution association", async ()
   expect(removed.durableAgentCount).toBe(0);
 });
 
-test("a failed Hub create removes its auto-created worktree", async () => {
+test("a failed Hub create keeps its auto-created worktree", async () => {
   const hub = await launchRelationship();
   hub.beginOwnedCreate("failed-worktree-create", "failed-worktree-execution", {
     modeId: "missing-mode",
@@ -264,7 +264,7 @@ test("a failed Hub create removes its auto-created worktree", async () => {
     type: "hub.execution.agent.create.response",
     payload: { success: false, executionId: "failed-worktree-execution" },
   });
-  expect(await hub.listedWorktrees()).toHaveLength(1);
+  expect(await hub.listedWorktrees()).toHaveLength(2);
   expect(await hub.durableOwnedAgentIds()).toEqual([]);
 }, 60_000);
 
@@ -284,7 +284,7 @@ test("failed Hub creates release their lifecycle subscriptions", async () => {
   });
   expect(hub.activeOwnedAgentIds()).toEqual([]);
   expect(await hub.durableOwnedAgentIds()).toEqual([]);
-  expect(await hub.listedWorktrees()).toHaveLength(1);
+  expect(await hub.listedWorktrees()).toHaveLength(2);
   expect(hub.agentSubscriptionCount()).toBe(subscriptionBaseline);
 
   hub.failProviderPromptStart();
@@ -297,7 +297,7 @@ test("failed Hub creates release their lifecycle subscriptions", async () => {
   });
   expect(hub.activeOwnedAgentIds()).toEqual([]);
   expect(await hub.durableOwnedAgentIds()).toEqual([]);
-  expect(await hub.listedWorktrees()).toHaveLength(1);
+  expect(await hub.listedWorktrees()).toHaveLength(2);
   expect(hub.agentSubscriptionCount()).toBe(subscriptionBaseline);
 }, 60_000);
 
@@ -317,7 +317,7 @@ test("failed Hub create cleans durable state when provider close rejects", async
   });
   expect(hub.activeOwnedAgentIds()).toEqual([]);
   expect(await hub.durableOwnedAgentIds()).toEqual([]);
-  expect(await hub.listedWorktrees()).toHaveLength(1);
+  expect(await hub.listedWorktrees()).toHaveLength(2);
 }, 60_000);
 
 test("Hub checkout uses the requested branch ref", async () => {

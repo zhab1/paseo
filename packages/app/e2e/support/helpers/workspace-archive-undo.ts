@@ -66,6 +66,22 @@ export async function expectHostWorkspaceSettledActive(
     .toEqual({ active: true, archiving: false });
 }
 
+/** Waits until the host no longer lists the workspace, which means its archive has finished. */
+export async function expectHostWorkspaceArchived(
+  client: DaemonClient,
+  workspaceId: string,
+): Promise<void> {
+  await expect
+    .poll(
+      async () => {
+        const { entries } = await client.fetchWorkspaces();
+        return entries.some((entry) => entry.id === workspaceId);
+      },
+      { timeout: 30_000 },
+    )
+    .toBe(false);
+}
+
 export async function expectDirectoryPresence(directory: string, present: boolean): Promise<void> {
   await expect.poll(() => existsSync(directory), { timeout: 30_000 }).toBe(present);
 }

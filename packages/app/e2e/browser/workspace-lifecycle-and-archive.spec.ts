@@ -64,6 +64,7 @@ import { createTempGitRepo } from "../support/helpers/workspace";
 import {
   archiveFromRowButton,
   expectDirectoryPresence,
+  expectHostWorkspaceArchived,
   expectHostWorkspaceSettledActive,
   holdNextArchiveRequest,
   outlastUndoWindow,
@@ -374,9 +375,7 @@ test.describe("Workspace archive undo", () => {
     await test.step("Undo after the archive finished reopens the kept worktree", async () => {
       await archiveFromRowButton(page, worktree.workspaceId);
       await undoButton(page).hover();
-      await expect
-        .poll(async () => (await client.fetchWorkspaces()).entries.map((entry) => entry.id))
-        .not.toContain(worktree.workspaceId);
+      await expectHostWorkspaceArchived(client, worktree.workspaceId);
       await expectDirectoryPresence(worktree.workspaceDirectory, true);
       await undoButton(page).click();
 
@@ -515,15 +514,7 @@ test.describe("Workspace archive undo", () => {
 
     await pressArchiveShortcut(page);
     await expectWorkspaceAbsentFromSidebar(page, worktree.workspaceId);
-    await expect
-      .poll(
-        async () => {
-          const { entries } = await client.fetchWorkspaces();
-          return entries.some((entry) => entry.id === worktree.workspaceId);
-        },
-        { timeout: 30_000 },
-      )
-      .toBe(false);
+    await expectHostWorkspaceArchived(client, worktree.workspaceId);
     await expectDirectoryPresence(worktree.workspaceDirectory, true);
   });
 
