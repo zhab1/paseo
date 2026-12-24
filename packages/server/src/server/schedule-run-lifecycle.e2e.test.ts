@@ -528,7 +528,7 @@ test("worktree isolation creates a run worktree and archiveOnFinish keeps it", a
     cwd: repoDir,
     encoding: "utf8",
   });
-  expect(worktreeList).toContain(agent.cwd);
+  expect(worktreeList).toContain(agent.cwd.replaceAll("\\", "/"));
 
   events.stop();
 });
