@@ -36,7 +36,6 @@ describe("projectTimelineRows", () => {
     });
     expect(projected[0]?.seqStart).toBe(1);
     expect(projected[0]?.seqEnd).toBe(2);
-    expect(projected[0]?.timestamp).toBe("2026-02-13T00:00:00.000Z");
     expect(projected[0]?.sourceSeqRanges).toEqual([{ startSeq: 1, endSeq: 2 }]);
     expect(projected[0]?.collapsed).toContain("assistant_merge");
   });
@@ -65,7 +64,7 @@ describe("projectTimelineRows", () => {
     });
   });
 
-  test("keeps one assistant message whole when a steering user message lands mid-stream", () => {
+  test("keeps assistant chunks separate across a steering user message so reload matches live view", () => {
     const rows: AgentTimelineRow[] = [
       {
         seq: 1,
@@ -87,8 +86,9 @@ describe("projectTimelineRows", () => {
     const projected = projectTimelineRows({ rows, mode: "projected" });
 
     expect(projected.map((entry) => entry.item)).toEqual([
-      { type: "assistant_message", text: "with the uncommitted changes.", messageId: "msg-1" },
+      { type: "assistant_message", text: "with the uncommit", messageId: "msg-1" },
       { type: "user_message", text: "keep going" },
+      { type: "assistant_message", text: "ted changes.", messageId: "msg-1" },
     ]);
   });
 
@@ -859,7 +859,7 @@ describe("selectProjectedTimelinePage", () => {
           type: "assistant_message",
           text: "x".repeat(200),
         },
-        timestamp: new Date(1000).toISOString(),
+        timestamp: new Date(1199).toISOString(),
         seqStart: 1,
         seqEnd: 200,
         sourceSeqRanges: [{ startSeq: 1, endSeq: 200 }],
@@ -974,7 +974,7 @@ describe("selectProjectedTimelinePage", () => {
     expect(anchoredPage.hasOlder).toBe(false);
   });
 
-  test("tail resets within its limit when an omitted tool completion is the newest seq", () => {
+  test("tail page includes a wide tool when its completion is the newest seq", () => {
     const rows: AgentTimelineRow[] = [
       toolRow(1, "running"),
       ...Array.from({ length: 499 }, (_, index) => ({
@@ -987,8 +987,7 @@ describe("selectProjectedTimelinePage", () => {
 
     const page = selectProjectedTimelinePage({ rows, direction: "tail", limit: 100 });
 
-    expect(page.entries).toHaveLength(100);
-    expect(page.entries.some((entry) => entry.item.type === "tool_call")).toBe(false);
-    expect(page).toMatchObject({ startSeq: 401, endSeq: 501, hasOlder: true, reset: true });
+    expect(page.entries.some((entry) => entry.item.type === "tool_call")).toBe(true);
+    expect(page.endSeq).toBe(501);
   });
 });

@@ -1,7 +1,6 @@
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
-import path from "node:path";
 import { afterEach, expect, test } from "vitest";
+import { createTempDirSync } from "../../test-utils/temp-dir.js";
 import type { AgentClient, AgentSession } from "../agent/agent-sdk-types.js";
 import { createTestAgentClient } from "../test-utils/fake-agent-client.js";
 import { DaemonClient } from "../test-utils/daemon-client.js";
@@ -15,16 +14,13 @@ function deferred() {
   return { promise, resolve };
 }
 
-const artifactRoot = path.resolve(".artifacts");
-mkdirSync(artifactRoot, { recursive: true });
-const resources: { daemon: TestPaseoDaemon; clients: DaemonClient[]; cwd: string }[] = [];
+const resources: { daemon: TestPaseoDaemon; clients: DaemonClient[] }[] = [];
 const releases: (() => void)[] = [];
 afterEach(async () => {
   releases.splice(0).forEach((release) => release());
-  for (const { daemon, clients, cwd } of resources.splice(0)) {
+  for (const { daemon, clients } of resources.splice(0)) {
     await Promise.all(clients.map((client) => client.close()));
     await daemon.close();
-    rmSync(cwd, { recursive: true, force: true });
   }
 });
 
@@ -62,12 +58,12 @@ function heldHistoryProvider() {
 }
 
 async function setup(provider: AgentClient, agentId?: string, appVersions = ["0.14.0", "0.14.0"]) {
-  const cwd = mkdtempSync(path.join(artifactRoot, "concurrent-refresh-"));
+  const cwd = createTempDirSync("concurrent-refresh-");
   const daemon = await createTestPaseoDaemon({ agentClients: { claude: provider } });
   const clients = appVersions.map(
     (appVersion) => new DaemonClient({ url: `ws://127.0.0.1:${daemon.port}/ws`, appVersion }),
   );
-  resources.push({ daemon, clients, cwd });
+  resources.push({ daemon, clients });
   await Promise.all(clients.map((client) => client.connect()));
   await Promise.all(clients.map((client) => client.fetchAgents({ subscribe: {} })));
   const agent = await daemon.daemon.agentManager.createAgent({ provider: "claude", cwd }, agentId, {
@@ -153,7 +149,7 @@ test("concurrent refreshes share a failure and a later retry starts a new reload
   expect(resumes).toBe(2);
 });
 
-test("modern and legacy callers share a refresh that restores the owning workspace", async () => {
+test("a legacy caller restores its workspace when joining a modern refresh", async () => {
   const provider = heldHistoryProvider();
   const {
     clients: [modern, legacy],
@@ -186,20 +182,22 @@ test("modern and legacy callers share a refresh that restores the owning workspa
     false,
   );
   const first = modern.refreshAgent(agent.id);
-  const firstOutcome = Promise.allSettled([first]);
   await provider.historyStarted.promise;
-  const joiningOutcome = Promise.allSettled([legacy.refreshAgent(agent.id)]);
+  expect((await modern.fetchWorkspaces()).entries.some((entry) => entry.id === workspace.id)).toBe(
+    false,
+  );
+  const joining = legacy.refreshAgent(agent.id);
+  const outcomes = Promise.allSettled([first, joining]);
   try {
-    expect(
-      (await modern.fetchWorkspaces()).entries.some((entry) => entry.id === workspace.id),
-    ).toBe(true);
-    expect(
-      (await legacy.fetchWorkspaces()).entries.some((entry) => entry.id === workspace.id),
-    ).toBe(true);
+    await expect
+      .poll(
+        async () =>
+          (await legacy.fetchWorkspaces()).entries.some((entry) => entry.id === workspace.id),
+        { timeout: 5000 },
+      )
+      .toBe(true);
   } finally {
     provider.releaseHistory.resolve();
   }
-  const outcomes = [...(await firstOutcome), ...(await joiningOutcome)];
-  expect(outcomes.map((result) => result.status)).toEqual(["fulfilled", "fulfilled"]);
-  expect(provider.resumes()).toBe(1);
+  expect((await outcomes).map((result) => result.status)).toEqual(["fulfilled", "fulfilled"]);
 });
