@@ -23,6 +23,12 @@ export const UntrustedWorktreeSourceSchema = z.object({
   headRepository: z.string().min(1),
 });
 
+// A teardown that archiving a workspace skipped. It runs before the worktree is deleted.
+const SkippedTeardownSchema = z.object({
+  workspaceId: z.string().min(1),
+  cwd: z.string().min(1),
+});
+
 // baseRefName is the display name; baseRef is the checkout's current exact base
 // ("refs/remotes/upstream/main"). baseRef is optional because worktrees written before it
 // existed only have the name — there are no migrations, so readers fall back.
@@ -33,6 +39,7 @@ const PaseoWorktreeMetadataV1Schema = z.object({
   changeRequestLookupTarget: ChangeRequestLookupTargetSchema.optional(),
   worktreeManagerPluginId: z.string().min(1).optional(),
   untrustedSource: UntrustedWorktreeSourceSchema.optional(),
+  skippedTeardowns: z.array(SkippedTeardownSchema).optional(),
 });
 
 const PaseoWorktreeMetadataV2Schema = z.object({
@@ -42,6 +49,7 @@ const PaseoWorktreeMetadataV2Schema = z.object({
   changeRequestLookupTarget: ChangeRequestLookupTargetSchema.optional(),
   worktreeManagerPluginId: z.string().min(1).optional(),
   untrustedSource: UntrustedWorktreeSourceSchema.optional(),
+  skippedTeardowns: z.array(SkippedTeardownSchema).optional(),
   firstAgentBranchAutoName: z
     .discriminatedUnion("status", [
       z.object({
@@ -70,6 +78,7 @@ const PaseoWorktreeMetadataSchema = z.union([
 export type PaseoWorktreeMetadata = z.infer<typeof PaseoWorktreeMetadataSchema>;
 export type PaseoWorktreeChangeRequestHint = z.infer<typeof ChangeRequestLookupTargetSchema>;
 export type PaseoWorktreeUntrustedSource = z.infer<typeof UntrustedWorktreeSourceSchema>;
+export type PaseoWorktreeSkippedTeardown = z.infer<typeof SkippedTeardownSchema>;
 
 export function createPaseoWorktreeChangeRequestHint(
   input: PaseoWorktreeChangeRequestHint,
@@ -310,6 +319,22 @@ export async function setPaseoWorktreeUntrustedSource(
     const next: PaseoWorktreeMetadata = untrustedSource ? { ...rest, untrustedSource } : rest;
     await writePaseoWorktreeMetadataFile(root, next);
     return untrustedSource ? true : hadUntrustedSource;
+  });
+}
+
+/** Saves what `update` makes of the skipped teardowns, and returns it. */
+export async function updatePaseoWorktreeSkippedTeardowns(
+  worktreeRoot: string,
+  update: (skipped: PaseoWorktreeSkippedTeardown[]) => PaseoWorktreeSkippedTeardown[],
+): Promise<PaseoWorktreeSkippedTeardown[]> {
+  return mutateMetadata(worktreeRoot, async (root) => {
+    const current = await readMetadataFile(root);
+    const skipped = current?.skippedTeardowns ?? [];
+    const next = update(skipped);
+    if (JSON.stringify(next) === JSON.stringify(skipped)) return next;
+    if (!current) throw new Error("Cannot save skipped teardowns: missing worktree metadata");
+    await writePaseoWorktreeMetadataFile(root, { ...current, skippedTeardowns: next });
+    return next;
   });
 }
 

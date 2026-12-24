@@ -25,7 +25,6 @@ import {
 import { createTempGitRepo } from "../support/helpers/workspace";
 import {
   answerArchiveWarning,
-  expectDirectoryPresence,
   pressArchiveShortcut,
   rowArchiveButton,
   undoButton,
@@ -231,10 +230,10 @@ test.describe("Worktree archive and risk warnings", () => {
     });
   });
 
-  async function createWorktree(slug: string, repoPath = tempRepo.path) {
-    const project = await openProjectViaDaemon(client, repoPath);
+  async function createWorktree(slug: string) {
+    const project = await openProjectViaDaemon(client, tempRepo.path);
     const worktree = await createWorktreeViaDaemon(client, {
-      cwd: repoPath,
+      cwd: tempRepo.path,
       slug: `${slug}-${Date.now()}`,
     });
     createdWorktreeDirectories.add(worktree.workspaceDirectory);
@@ -292,7 +291,7 @@ test.describe("Worktree archive and risk warnings", () => {
     return { worktree, inspectRequest };
   }
 
-  test("a dirty managed worktree remains, with no warning, until its last workspace is archived", async ({
+  test("a dirty managed worktree archives with no warning until its last workspace, and keeps its files", async ({
     page,
   }) => {
     const first = await createWorktree("shared-archive");
@@ -325,11 +324,11 @@ test.describe("Worktree archive and risk warnings", () => {
     expect(warnings[0]).toContain(`Archive "Second workspace"?`);
     expect(warnings[0]).toContain(UNCOMMITTED_FILE_WARNING);
     await expectWorkspaceAbsentFromSidebar(page, sibling.id);
-    await expectDirectoryPresence(first.workspaceDirectory, false);
-    createdWorktreeDirectories.delete(first.workspaceDirectory);
+    await expectWorkspaceAbsentFromHost(client, sibling.id);
+    expect(existsSync(dirtyFile)).toBe(true);
   });
 
-  test("a dirty worktree's archive lists the host's warning, Cancel keeps it, and Archive deletes it", async ({
+  test("a dirty worktree's archive lists the host's warning, Cancel keeps it open, and Archive keeps its files", async ({
     page,
   }) => {
     const worktree = await createWorktree("archive-risk");
@@ -353,8 +352,8 @@ test.describe("Worktree archive and risk warnings", () => {
     expect(secondWarning.message()).toContain(UNCOMMITTED_FILE_WARNING);
 
     await expectWorkspaceAbsentFromSidebar(page, worktree.workspaceId);
-    await expectDirectoryPresence(worktree.workspaceDirectory, false);
-    createdWorktreeDirectories.delete(worktree.workspaceDirectory);
+    await expectWorkspaceAbsentFromHost(client, worktree.workspaceId);
+    expect(existsSync(path.join(worktree.workspaceDirectory, "DIRTY.md"))).toBe(true);
   });
 
   test("archiving every workspace of a dirty worktree together asks once, and Cancel sends nothing", async ({
@@ -383,9 +382,9 @@ test.describe("Worktree archive and risk warnings", () => {
     );
     await expectWorkspaceAbsentFromSidebar(page, worktree.workspaceId);
     await expectWorkspaceAbsentFromSidebar(page, siblingId);
-    await expectDirectoryPresence(worktree.workspaceDirectory, false);
+    await expectWorkspaceAbsentFromHost(client, worktree.workspaceId);
     expect(countArchiveWorkspaceRequests(gate, worktree.workspaceId)).toBe(1);
-    createdWorktreeDirectories.delete(worktree.workspaceDirectory);
+    expect(existsSync(path.join(worktree.workspaceDirectory, "DIRTY.md"))).toBe(true);
   });
 
   test("the row's archive button warns from the host while the row has no git status, and Cancel keeps the worktree", async ({
@@ -503,30 +502,6 @@ test.describe("Worktree archive and risk warnings", () => {
     await expectWorktreeKept(page, worktree);
     expect(relay.archiveRequests()).toBe(0);
     expect(existsSync(path.join(worktree.workspaceDirectory, "DIRTY.md"))).toBe(true);
-  });
-
-  test("an archive that leaves the worktree folder behind says so on its toast", async ({
-    page,
-  }) => {
-    const teardownRepo = await createTempGitRepo("wt-archive-left-", {
-      paseoConfig: {
-        worktree: { teardown: ["node -e \"console.error('teardown failed'); process.exit(1)\""] },
-      },
-    });
-    try {
-      const worktree = await createWorktree("archive-left-behind", teardownRepo.path);
-      await openSidebarRow(page, worktree.workspaceId);
-
-      await clickRowArchiveButton(page, worktree.workspaceId);
-
-      await expectWorkspaceAbsentFromSidebar(page, worktree.workspaceId);
-      await expect(page.getByTestId("app-toast-message")).toContainText(
-        `Workspace archived. Its folder is still on disk: ${worktree.workspaceDirectory}`,
-      );
-      expect(existsSync(worktree.workspaceDirectory)).toBe(true);
-    } finally {
-      await teardownRepo.cleanup().catch(() => undefined);
-    }
   });
 
   test("opening another workspace while the host answers keeps it open after a row archive", async ({

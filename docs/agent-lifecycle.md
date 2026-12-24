@@ -313,7 +313,7 @@ Archive sets `archivedAt`, invokes the provider's native archive hook, and casca
 children. The timeline and the provider children stay, so an archived chat reads them without its
 provider; deleting the agent removes them.
 
-`create_agent_request` can opt an agent into `autoArchive`. In that mode the daemon archives the agent after the first terminal turn event (`turn_completed`, `turn_failed`, or `turn_canceled`). When the agent owns an isolated workspace, auto-archive archives that workspace too; the managed worktree is removed when its final workspace reference is gone.
+`create_agent_request` can opt an agent into `autoArchive`. In that mode the daemon archives the agent after the first terminal turn event (`turn_completed`, `turn_failed`, or `turn_canceled`). When the agent owns an isolated workspace, auto-archive archives that workspace too; the managed worktree stays on disk.
 
 Archiving runs through `AgentManager.archiveAgent` (`packages/server/src/server/agent/agent-manager.ts`):
 
@@ -346,20 +346,30 @@ A request takes its place in the lane before its first `await`. Arrival order de
 sent right behind its archive still cancels it.
 
 An aborted archive stops at its next checkpoint and reports `canceled`; the undo unarchives only
-the agents that archive itself archived. Deleting the worktree directory is the point of no
-return: an undo after it recreates the worktree through workspace recovery. The client shows or
-hides the row by the latest local intent, so a late remove or upsert from a superseded request
-does not flip it back. Tabs and layout are purged only once the undo window closes with the
-archive committed.
+the agents that archive itself archived. Archiving a workspace keeps its directory, Git
+registration and files, ignored ones included, and runs no teardown, so Undo and Unarchive reopen it
+in place. `force` skips the checks and deletes nothing. The client shows or hides the row by the
+latest local intent, so a late remove or upsert from a superseded request does not flip it back.
+Tabs and layout are purged only once the undo window closes with the archive committed.
+
+Two actions delete a Paseo-owned backing. Removing a project deletes the backings of its active
+workspaces and leaves a directory on disk when all its workspaces were archived earlier. Removing a
+worktree (`paseo worktree archive`) deletes it whether its workspaces are active or archived. While
+another active workspace uses the directory, both keep it and run no teardown. The worktree's
+metadata in its Git directory remembers every teardown that was skipped, because a workspace record
+can outlive its worktree and name a newer one at the same path. Those teardowns run before the
+directory goes. A failed one keeps the worktree, and removing the worktree again deletes it.
+Deleting the directory is the point of no return: an undo after it recreates the worktree from Git
+through workspace recovery.
+
+`workspace.archive.inspect.request` does not say whether the client is about to archive a workspace
+or remove its project. It reports what a removal would delete, so a client that inspects first can
+warn about files that archiving a workspace keeps.
 
 A workspace with no project owns its folder, `$PASEO_HOME/workspaces/<workspaceId>`, and archiving
-it deletes that folder. An empty folder goes silently and Restore or Undo recreates it, always
-before the record is unarchived: the reconciler archives an active managed workspace whose folder
-is missing, so the other order would archive it again. A folder with any entry, including `.git`,
-blocks a non-forced archive with `directory.not_empty`, and a forced archive deletes it
-permanently. Restore brings back an empty folder, so a workspace that had become a git checkout
-returns as a plain directory. Clients without `workspace_archive_warnings` skip the check and the
-daemon removes the folder with `rmdir`, which refuses a non-empty one and leaves it on disk.
+it keeps that folder. When the folder is missing, Restore or Undo recreates it empty, always before
+the record is unarchived: the reconciler archives an active managed workspace whose folder is
+missing, so the other order would archive it again.
 
 Opening an archived agent shows it without changing either archive state. Workspace
 **Unarchive**, **Restore**, Undo, and reopening the directory recover the agents closed by that

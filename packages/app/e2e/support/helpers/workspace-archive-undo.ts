@@ -1,6 +1,4 @@
-import { existsSync, mkdtempSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
-import path from "node:path";
+import { existsSync } from "node:fs";
 import type { Dialog, Page } from "@playwright/test";
 import { expect } from "../fixtures";
 import type { connectNewWorkspaceDaemonClient } from "./new-workspace";
@@ -111,26 +109,6 @@ interface SessionRequest {
 function parseSessionRequest(message: string | Buffer): SessionRequest | null {
   const envelope = parseWsJsonFrame<{ type?: unknown; message?: SessionRequest }>(message);
   return envelope?.type === "session" ? (envelope.message ?? null) : null;
-}
-
-export interface GatedTeardown {
-  /** The `paseo.json` config whose worktree teardown parks until released. */
-  paseoConfig: Record<string, unknown>;
-  expectStarted(): Promise<void>;
-  release(): void;
-}
-
-/** A worktree teardown that parks an archive mid-flight, so an undo lands while it runs. */
-export function createGatedTeardown(): GatedTeardown {
-  const gateDir = mkdtempSync(path.join(tmpdir(), "archive-undo-gate-"));
-  const startedPath = path.join(gateDir, "started");
-  const releasePath = path.join(gateDir, "release");
-  const teardown = `node -e "const fs=require('fs');fs.writeFileSync('${startedPath}','started');const timer=setInterval(()=>{if(fs.existsSync('${releasePath}'))clearInterval(timer)},20)"`;
-  return {
-    paseoConfig: { worktree: { teardown: [teardown] } },
-    expectStarted: () => expectDirectoryPresence(startedPath, true),
-    release: () => writeFileSync(releasePath, "release\n"),
-  };
 }
 
 /**

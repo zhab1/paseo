@@ -1266,52 +1266,28 @@ describe("Suite D: Provider Tools", () => {
 });
 
 describe("Suite E: Workspace Tools", () => {
-  test.each([false, true])(
-    "archive_workspace respects force=%s for untracked files",
-    async (force) => {
-      const created = await callToolStructured(topLevelClient, "create_workspace", {
-        isolation: "worktree",
-        path: worktreeRepoCwd,
-        baseBranch: "main",
-        branchName: `parity-archive-${force}`,
-      });
-      const workspaceId = str(created.workspaceId);
-      const cwd = str(created.cwd);
-      const file = path.join(cwd, "untracked.txt");
-      await writeFile(file, "keep this file");
+  test.each([false, true])("archive_workspace keeps untracked files (force: %s)", async (force) => {
+    const created = await callToolStructured(topLevelClient, "create_workspace", {
+      isolation: "worktree",
+      path: worktreeRepoCwd,
+      baseBranch: "main",
+      branchName: `parity-archive-${force}`,
+    });
+    const workspaceId = str(created.workspaceId);
+    const file = path.join(str(created.cwd), "untracked.txt");
+    await writeFile(file, "keep this file");
 
-      if (force) {
-        const result = await callToolStructured(topLevelClient, "archive_workspace", {
-          workspaceId,
-          force: true,
-        });
-        expect(result.removedDirectory).toBe(true);
-        await expect(readFile(file, "utf8")).rejects.toMatchObject({ code: "ENOENT" });
-      } else {
-        const response = await topLevelClient.callTool({
-          name: "archive_workspace",
-          args: { workspaceId },
-        });
-        expect(response.isError).toBe(true);
-        const text = response.content
-          .filter((item): item is { type: "text"; text: string } => item.type === "text")
-          .map((item) => item.text)
-          .join("\n");
-        expect(text).toContain("1 file has uncommitted changes that will be deleted.");
-        expect(text).toContain("Nothing was changed.");
-        await expect(readFile(file, "utf8")).resolves.toBe("keep this file");
-        const remaining = await callToolStructured(topLevelClient, "list_workspaces", {});
-        expect(recordArr(remaining.workspaces).map((workspace) => workspace.workspaceId)).toContain(
-          workspaceId,
-        );
-        // Clean up so the worktree does not linger for later tests.
-        await callToolStructured(topLevelClient, "archive_workspace", {
-          workspaceId,
-          force: true,
-        });
-      }
-    },
-  );
+    const result = await callToolStructured(topLevelClient, "archive_workspace", {
+      workspaceId,
+      force,
+    });
+    expect(result.removedDirectory).toBe(false);
+    await expect(readFile(file, "utf8")).resolves.toBe("keep this file");
+    const remaining = await callToolStructured(topLevelClient, "list_workspaces", {});
+    expect(recordArr(remaining.workspaces).map((workspace) => workspace.workspaceId)).not.toContain(
+      workspaceId,
+    );
+  });
 
   test("background worktree creation, discovery and archive use ordinary workspace ownership", async () => {
     const created = await callToolStructured(topLevelClient, "create_workspace", {

@@ -159,18 +159,23 @@ test("create_agent_request creates a worktree and auto-archives both after the f
 
   await ctx.client.waitForFinish(created.id, 10000);
 
-  // Auto-archive is asynchronous after the agent turns complete; poll until the
-  // last-reference worktree directory is gone.
+  // Auto-archive is asynchronous after the agent turns complete; poll until the workspace is
+  // gone. Its worktree stays on disk.
   await expectAgentAbsentFromActiveList(created.id);
-  await expect.poll(() => existsSync(created.cwd), { timeout: 10000, interval: 100 }).toBe(false);
+  await expect
+    .poll(async () => (await ctx.client.fetchWorkspaces()).entries.length, {
+      timeout: 10000,
+      interval: 100,
+    })
+    .toBe(0);
   // Archived tabs can continue asking for history, and those reads are served from
-  // persisted state. They must not recreate the removed worktree or its workspace
-  // observation, and must not compromise the next agent lifecycle.
+  // persisted state. They must not recreate the workspace observation, and must not
+  // compromise the next agent lifecycle.
   const staleTimelineReads = await Promise.allSettled(
     Array.from({ length: 10 }, () => ctx.client.fetchAgentTimeline(created.id, { limit: 20 })),
   );
   expect(staleTimelineReads.every((result) => result.status === "fulfilled")).toBe(true);
-  expect(existsSync(created.cwd)).toBe(false);
+  expect(existsSync(created.cwd)).toBe(true);
   expect((await ctx.client.fetchWorkspaces()).entries).toHaveLength(0);
   const subsequent = await ctx.client.createAgent({
     config: { ...getFullAccessConfig("codex"), cwd: repoDir },
@@ -224,13 +229,13 @@ test("create_agent_request auto-archives a nested workspace from an existing Pas
       { timeout: 10000, interval: 100 },
     )
     .toBe(false);
-  await expect.poll(() => existsSync(created.cwd), { timeout: 10000, interval: 100 }).toBe(false);
+  expect(existsSync(created.cwd)).toBe(true);
   expect(existsSync(source.worktreePath)).toBe(true);
 
   await ctx.client.archivePaseoWorktree({ worktreePath: source.worktreePath });
 }, 30000);
 
-test("failed nested worktree creation cleans up the created workspace and backing directory", async () => {
+test("failed nested worktree creation archives the created workspace and keeps its checkout", async () => {
   const repoDir = createGitRepoWithNestedDirectory();
   const source = await createAgentInBranchOffWorktree({
     branchName: "nested-failure-source",
@@ -254,20 +259,6 @@ test("failed nested worktree creation cleans up the created workspace and backin
   await expect
     .poll(
       async () => {
-        const listed = await ctx.client.getPaseoWorktreeList({ cwd: source.repoDir });
-        return (
-          listed.worktrees.length === 1 &&
-          createRealpathAwarePathMatcher(source.worktreePath)(
-            listed.worktrees[0]?.worktreePath ?? "",
-          )
-        );
-      },
-      { timeout: 10000, interval: 100 },
-    )
-    .toBe(true);
-  await expect
-    .poll(
-      async () => {
         const workspaces = await ctx.client.fetchWorkspaces();
         return (
           workspaces.entries.length === 1 &&
@@ -279,6 +270,11 @@ test("failed nested worktree creation cleans up the created workspace and backin
       { timeout: 10000, interval: 100 },
     )
     .toBe(true);
+  const listed = await ctx.client.getPaseoWorktreeList({ cwd: source.repoDir });
+  expect(listed.worktrees.map((worktree) => worktree.branchName).sort()).toEqual([
+    "nested-failure-cleanup",
+    "nested-failure-source",
+  ]);
 
   await ctx.client.archivePaseoWorktree({ worktreePath: source.worktreePath });
 }, 30000);
@@ -347,11 +343,11 @@ test("create_agent_request with worktree but no autoArchive leaves agent and wor
   await ctx.client.archivePaseoWorktree({ worktreePath: created.worktreePath });
 });
 
-test("archiving a created worktree removes the directory on last reference", async () => {
+test("removing a created worktree deletes its directory", async () => {
   const created = await createAgentInBranchOffWorktree();
 
   await ctx.client.waitForFinish(created.agentId, 10000);
-  await ctx.client.archivePaseoWorktree({ worktreePath: created.worktreePath });
+  await ctx.client.archivePaseoWorktree({ worktreePath: created.worktreePath, scope: "worktree" });
 
   await expectAgentAbsentFromActiveList(created.agentId);
   await expectWorktreeListEmpty(created.repoDir);

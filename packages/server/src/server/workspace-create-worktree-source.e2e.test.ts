@@ -272,7 +272,7 @@ if (process.argv[2] === "serve") {
   180000,
 );
 
-test("existing branch changes remain visible after archive and restore", async () => {
+test("existing branch changes remain visible after worktree removal and restore", async () => {
   const daemon = await createTestPaseoDaemon();
   const { repoDir } = createGitRepoWithBranch();
   const client = new DaemonClient({
@@ -317,7 +317,9 @@ test("existing branch changes remain visible after archive and restore", async (
   const gitStatus = { cwd, isGit: true, baseRef: "main" };
   await client.checkoutRefresh(cwd);
   expect(updates).toContainEqual(expect.objectContaining(gitStatus));
-  expect((await client.archiveWorkspace(workspace.id)).error).toBeNull();
+  expect(
+    (await client.archivePaseoWorktree({ worktreePath: cwd, scope: "worktree" })).error,
+  ).toBeNull();
   expect(existsSync(cwd)).toBe(false);
   await client.checkoutRefresh(cwd);
   expect((await client.getCheckoutStatus(cwd)).isGit).toBe(false);
@@ -537,7 +539,7 @@ test.each([
   "restore preserves %s through comparison, update and local merge",
   async (baseRef, conflictingRef) => {
     const workspace = await createRestorableWorkspace(baseRef);
-    await archiveAndRestoreWorkspace(workspace);
+    await removeAndRestoreWorktree(workspace);
     await expectRestoredComparison(workspace, conflictingRef);
     await updateFromOriginalBase(workspace);
     await expectMergeIntoLocalBase(workspace);
@@ -547,7 +549,7 @@ test.each([
 
 test("restore preserves upstream comparison and update but rejects a missing local merge target", async () => {
   const workspace = await createRestorableWorkspace("refs/remotes/upstream/main");
-  await archiveAndRestoreWorkspace(workspace);
+  await removeAndRestoreWorktree(workspace);
   await expectRestoredComparison(workspace, "refs/heads/main");
   await updateFromOriginalBase(workspace);
   await expectMissingLocalMergeTarget(workspace);
@@ -605,8 +607,10 @@ function createDivergentBases(repoDir: string, tempRoot: string): void {
   runGit(repoDir, "switch", "main");
 }
 
-async function archiveAndRestoreWorkspace({ client, workspace, cwd }: RestorableWorkspace) {
-  expect((await client.archiveWorkspace(workspace.id)).error).toBeNull();
+async function removeAndRestoreWorktree({ client, workspace, cwd }: RestorableWorkspace) {
+  expect(
+    (await client.archivePaseoWorktree({ worktreePath: cwd, scope: "worktree" })).error,
+  ).toBeNull();
   expect(existsSync(cwd)).toBe(false);
   expect(await client.inspectWorkspaceRecovery(workspace.id)).toMatchObject({ action: "restore" });
   await client.restoreWorkspace(workspace.id);

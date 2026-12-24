@@ -23,6 +23,8 @@ import {
 import {
   readPaseoWorktreeMetadata,
   setPaseoWorktreeUntrustedSource,
+  updatePaseoWorktreeSkippedTeardowns,
+  type PaseoWorktreeSkippedTeardown,
 } from "../../../utils/worktree-metadata.js";
 import { commandRunHook } from "../../command-run-hook.js";
 import type { DaemonCaller } from "../../authorization/index.js";
@@ -40,6 +42,8 @@ export type WorkspaceBackingDisposeResult =
 export interface WorkspaceBackingPrepareDisposalOptions {
   teardownTargets: ReadonlyArray<{ workspaceId: string; cwd: string }>;
   checkoutWorkspaceIds: readonly string[];
+  /** False when the backing stays: trust and the skipped teardown are recorded, nothing runs. */
+  removeBacking: boolean;
   requestId: string;
   checkpoint: () => void;
   caller?: DaemonCaller;
@@ -124,7 +128,7 @@ class ExternalDirectoryBacking implements WorkspaceBacking {
   async prepareDisposal(
     options: WorkspaceBackingPrepareDisposalOptions,
   ): Promise<WorkspaceBackingPrepareDisposalResult> {
-    if (this.descriptor.expectsPaseoOwnership) {
+    if (options.removeBacking && this.descriptor.expectsPaseoOwnership) {
       this.dependencies.sessionLogger?.warn(
         { targetPath: this.path, requestId: options.requestId },
         `Worktree directory left in place during archive: ${UNPROVEN_OWNERSHIP_REASON}`,
@@ -265,13 +269,30 @@ class PaseoWorktreeBacking implements WorkspaceBacking {
       options.teardownTargets,
       options.checkoutWorkspaceIds,
     );
+    if (!options.removeBacking) {
+      await this.updateSkippedTeardowns((skipped) =>
+        uniqueTeardownTargets([...skipped, ...teardownPlan.allowedTargets]),
+      );
+      return { status: "ready" };
+    }
     this.untrustedBacking =
       teardownPlan.untrustedBacking ||
       Boolean(await this.dependencies.isCheckoutUntrusted(this.path));
 
+    const skippedTargets = teardownPlan.untrustedBacking
+      ? []
+      : await this.updateSkippedTeardowns((skipped) => skipped);
     try {
-      for (const teardownTarget of uniqueTeardownTargets(teardownPlan.allowedTargets)) {
+      for (const teardownTarget of uniqueTeardownTargets([
+        ...teardownPlan.allowedTargets,
+        ...skippedTargets,
+      ])) {
         options.checkpoint();
+        // One attempt each: removing the worktree again after a failed teardown deletes it.
+        const matchesTarget = createRealpathAwarePathMatcher(teardownTarget.cwd);
+        await this.updateSkippedTeardowns((skipped) =>
+          skipped.filter((item) => !matchesTarget(item.cwd)),
+        );
         await runWorktreeTeardownCommands({
           worktreePath: this.path,
           teardownCwd: teardownTarget.cwd,
@@ -299,6 +320,20 @@ class PaseoWorktreeBacking implements WorkspaceBacking {
       throw error;
     }
     return { status: "ready" };
+  }
+
+  private async updateSkippedTeardowns(
+    update: (skipped: PaseoWorktreeSkippedTeardown[]) => PaseoWorktreeSkippedTeardown[],
+  ): Promise<PaseoWorktreeSkippedTeardown[]> {
+    try {
+      return await updatePaseoWorktreeSkippedTeardowns(this.path, update);
+    } catch (error) {
+      this.dependencies.sessionLogger?.warn(
+        { err: error, targetPath: this.path },
+        "Failed to update the worktree's skipped teardowns",
+      );
+      return [];
+    }
   }
 
   async dispose(options: WorkspaceBackingDisposeOptions): Promise<WorkspaceBackingDisposeResult> {
@@ -526,15 +561,19 @@ export async function resolveBackingDescriptorByPath(
     worktreesRoot: dependencies.paseoWorktreesBaseRoot,
   };
   const ownership = await isPaseoOwnedWorktreeCwd(cwd, options);
+  const path = resolve(ownership.allowed && ownership.worktreePath ? ownership.worktreePath : cwd);
+  const metadata = ownership.allowed
+    ? await readPaseoWorktreeMetadata(path).catch(() => null)
+    : null;
   return {
-    path: resolve(ownership.allowed && ownership.worktreePath ? ownership.worktreePath : cwd),
+    path,
     isPaseoOwnedWorktree: ownership.allowed,
     isPaseoOwnedDirectory: false,
     expectsPaseoOwnership: true,
     registryProven: false,
     mainRepoRoot: ownership.repoRoot ?? null,
     paseoWorktreesRoot: ownership.worktreeRoot ?? null,
-    worktreeManagerPluginId: null,
+    worktreeManagerPluginId: metadata?.worktreeManagerPluginId ?? null,
     untrustedSource: null,
   };
 }

@@ -485,7 +485,7 @@ test("a local schedule run in an existing Paseo worktree stays in its project", 
   }
 });
 
-test("worktree isolation creates a run worktree and archiveOnFinish removes it", async () => {
+test("worktree isolation creates a run worktree and archiveOnFinish keeps it", async () => {
   const repoDir = createGitRepo();
   const expectedRoot = await getPaseoWorktreesRoot(
     repoDir,
@@ -523,12 +523,12 @@ test("worktree isolation creates a run worktree and archiveOnFinish removes it",
   ).toBe(true);
   expect(agent.cwd).not.toBe(repoDir);
   await waitForWorkspaceRemove(events.workspaceUpdates, agent.workspaceId!);
-  await expect.poll(() => existsSync(agent.cwd), { timeout: 10_000, interval: 100 }).toBe(false);
+  expect(existsSync(agent.cwd)).toBe(true);
   const worktreeList = execFileSync("git", ["worktree", "list", "--porcelain"], {
     cwd: repoDir,
     encoding: "utf8",
   });
-  expect(worktreeList).not.toContain(agent.cwd);
+  expect(worktreeList).toContain(agent.cwd);
 
   events.stop();
 });
@@ -575,7 +575,7 @@ test("update_schedule patches thinking, archive behavior, and isolation for the 
   expect(existsSync(agent.cwd)).toBe(true);
 });
 
-test("archiveOnFinish=true leaves a dirty run worktree active and preserves uncommitted files", async () => {
+test("archiveOnFinish=true archives a dirty run worktree and preserves uncommitted files", async () => {
   const repoDir = createGitRepo();
   const schedule = await createNewAgentSchedule({
     prompt: "Say done.",
@@ -612,11 +612,11 @@ test("archiveOnFinish=true leaves a dirty run worktree active and preserves unco
     const agentId = requireCompletedAgentId(ran);
     expect(dirtyFile).not.toBeNull();
     expect(runWorkspaceId).not.toBeNull();
+    await expect.poll(async () => [...(await activeAgentIds())]).not.toContain(agentId);
+    await expect
+      .poll(async () => (await ctx.client.fetchWorkspaces()).entries.map((entry) => entry.id))
+      .not.toContain(runWorkspaceId);
     expect(existsSync(dirtyFile!)).toBe(true);
-    expect((await ctx.client.fetchWorkspaces()).entries.map((entry) => entry.id)).toContain(
-      runWorkspaceId,
-    );
-    expect(await activeAgentIds()).toContain(agentId);
   } finally {
     unsubscribe();
   }

@@ -149,6 +149,25 @@ describe("WorkspaceArchiveOperations", () => {
     },
   );
 
+  test.each([false, true])(
+    "an in-flight archive with removeBacking=%s only accepts matching requests",
+    async (removeBacking) => {
+      const operations = new WorkspaceArchiveOperations();
+      const archive = parkedArchive(["agent-a"]);
+      const first = operations.archive("ws", archive.run, false, removeBacking);
+      await archive.started;
+
+      try {
+        await expect(operations.archive("ws", archive.run, false, !removeBacking)).rejects.toThrow(
+          "Archiving this workspace and removing its project cannot overlap.",
+        );
+      } finally {
+        archive.release();
+        await first;
+      }
+    },
+  );
+
   test("an archive requested during an undo runs after the undo, and wins", async () => {
     const operations = new WorkspaceArchiveOperations();
     await operations.archive("ws", async () => archived(["agent-a"]));

@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import pino from "pino";
@@ -184,7 +184,7 @@ test("auto-archive self-releases once and later cancellation waits harmlessly", 
   expect(agents.listenerCount()).toBe(0);
 });
 
-test("failed create cleanup skips teardown commands for an unapproved cross-repository checkout", async () => {
+test("failed create cleanup archives the workspace and keeps its checkout without running teardown", async () => {
   const { dispatch, marker, createdWorktree, archived, assertWorkspaceAutomationAllowed } =
     await createUntrustedWorktreeFixture("failed-create-untrusted", "failed-create-teardown.log");
 
@@ -197,11 +197,11 @@ test("failed create cleanup skips teardown commands for an unapproved cross-repo
     createdWorktree.workspace.workspaceId,
   );
   expect(archived.has(createdWorktree.workspace.workspaceId)).toBe(true);
-  expect(existsSync(createdWorktree.worktree.worktreePath)).toBe(false);
+  expect(existsSync(createdWorktree.worktree.worktreePath)).toBe(true);
   expect(existsSync(marker)).toBe(false);
 });
 
-test("first-turn auto-archive skips teardown commands for an unapproved cross-repository checkout", async () => {
+test("first-turn auto-archive keeps an unapproved cross-repository checkout without running teardown", async () => {
   const { dispatch, events, marker, createdWorktree, archived, assertWorkspaceAutomationAllowed } =
     await createUntrustedWorktreeFixture("auto-archive-untrusted", "auto-archive-teardown.log");
   const agentId = "agent-auto-archive-untrusted";
@@ -218,13 +218,15 @@ test("first-turn auto-archive skips teardown commands for an unapproved cross-re
     createdWorktree.workspace.workspaceId,
   );
   expect(archived.has(createdWorktree.workspace.workspaceId)).toBe(true);
-  expect(existsSync(createdWorktree.worktree.worktreePath)).toBe(false);
+  expect(existsSync(createdWorktree.worktree.worktreePath)).toBe(true);
   expect(existsSync(marker)).toBe(false);
 });
 
-test("first-turn auto-archive leaves a dirty worktree active and keeps its agent", async () => {
-  const { dispatch, events, createdWorktree, archived, emitAgentRemove } =
-    await createUntrustedWorktreeFixture("auto-archive-dirty", "auto-archive-dirty-teardown.log");
+test("first-turn auto-archive keeps a dirty worktree's files", async () => {
+  const { dispatch, events, createdWorktree, archived } = await createUntrustedWorktreeFixture(
+    "auto-archive-dirty",
+    "auto-archive-dirty-teardown.log",
+  );
   const dirtyFile = path.join(createdWorktree.worktree.worktreePath, "unsaved.txt");
   writeFileSync(dirtyFile, "keep me\n");
   const agentId = "agent-auto-archive-dirty";
@@ -237,7 +239,6 @@ test("first-turn auto-archive leaves a dirty worktree active and keeps its agent
   events.completeTurn(agentId);
   await registration.cancel();
 
-  expect(archived.has(createdWorktree.workspace.workspaceId)).toBe(false);
-  expect(existsSync(dirtyFile)).toBe(true);
-  expect(emitAgentRemove).not.toHaveBeenCalled();
+  expect(archived.has(createdWorktree.workspace.workspaceId)).toBe(true);
+  expect(readFileSync(dirtyFile, "utf8")).toBe("keep me\n");
 });

@@ -118,7 +118,6 @@ async function createNestedWorktree(capable: DaemonClient) {
     action: "branch-off",
     refName: "main",
   });
-  const workspaceId = created.workspace!.id;
   const worktreePath = created.workspace!.workspaceDirectory;
   writeFileSync(path.join(repoDir, ".git", "info", "exclude"), ".claude/\n");
   const nestedPath = path.join(worktreePath, ".claude", "worktrees", "agent-1");
@@ -126,19 +125,75 @@ async function createNestedWorktree(capable: DaemonClient) {
     cwd: worktreePath,
     stdio: "pipe",
   });
-  return { workspaceId, worktreePath, nestedPath };
+  return { worktreePath, nestedPath };
 }
 
+test("archive keeps a worktree through Unarchive, and worktree archive still removes it", async () => {
+  const repoDir = createGitRepo();
+  const teardownLog = path.join(repoDir, "teardown.log");
+  const teardown = `node -e "require('fs').writeFileSync('${teardownLog}', 'ran')"`;
+  writeFileSync(path.join(repoDir, "paseo.json"), JSON.stringify({ worktree: { teardown } }));
+  writeFileSync(path.join(repoDir, ".gitignore"), ".analysis/\n");
+  execFileSync("git", ["add", "."], { cwd: repoDir });
+  execFileSync("git", ["-c", "commit.gpgsign=false", "commit", "-m", "teardown"], { cwd: repoDir });
+  const capable = await connectCapableClient();
+  try {
+    const created = await capable.createPaseoWorktree({
+      cwd: repoDir,
+      worktreeSlug: "kept-e2e",
+      action: "branch-off",
+      refName: "main",
+    });
+    const workspaceId = created.workspace!.id;
+    const worktreePath = created.workspace!.workspaceDirectory;
+    mkdirSync(path.join(worktreePath, ".analysis"));
+    const files = [".gitignore", "untracked.txt", ".analysis/result.txt"];
+    for (const file of files) writeFileSync(path.join(worktreePath, file), `.analysis/ ${file}\n`);
+    const git = (...args: string[]) =>
+      execFileSync("git", args, { cwd: worktreePath, encoding: "utf8" });
+    const snapshot = () => ({
+      files: files.map((file) => readFileSync(path.join(worktreePath, file), "utf8")),
+      head: git("rev-parse", "HEAD"),
+      status: git("status", "--porcelain", "--ignored"),
+      worktrees: git("worktree", "list", "--porcelain"),
+    });
+    const before = snapshot();
+
+    for (const reopen of ["restoreWorkspace", "undoWorkspaceArchive"] as const) {
+      const archived = await capable.archiveWorkspace(workspaceId);
+      expect(archived).toMatchObject({ error: null, removedDirectory: false });
+      expect(await activeWorkspaceIds(capable)).not.toContain(workspaceId);
+      expect(snapshot()).toEqual(before);
+      expect(await capable.inspectWorkspaceRecovery(workspaceId)).toMatchObject({
+        kind: "recoverable",
+        action: "unarchive",
+      });
+      await capable[reopen](workspaceId);
+      expect(await activeWorkspaceIds(capable)).toContain(workspaceId);
+      expect(snapshot()).toEqual(before);
+    }
+    await capable.archiveWorkspace(workspaceId);
+    expect(existsSync(teardownLog)).toBe(false);
+
+    const removal = { worktreePath, scope: "worktree" as const };
+    const blocked = await capable.archivePaseoWorktree(removal);
+    expect(blocked.success).toBe(false);
+    expect(snapshot()).toEqual(before);
+    const removed = await capable.archivePaseoWorktree({ ...removal, force: true });
+    expect(removed).toMatchObject({ error: null, removedDirectory: true });
+    expect(existsSync(worktreePath)).toBe(false);
+    expect(readFileSync(teardownLog, "utf8")).toBe("ran");
+  } finally {
+    await capable.close();
+  }
+}, 60_000);
+
 test.each(["original", "renamed", "reused", "mixed"])(
-  "archive protects dirty nested worktrees (%s)",
+  "worktree archive protects dirty nested worktrees (%s)",
   async (scenario) => {
     const capable = await connectCapableClient();
     try {
-      const {
-        workspaceId,
-        worktreePath,
-        nestedPath: original,
-      } = await createNestedWorktree(capable);
+      const { worktreePath, nestedPath: original } = await createNestedWorktree(capable);
       const moved = scenario === "renamed" || scenario === "reused";
       const nestedPath = moved ? original + "-moved" : original;
       if (moved) renameSync(original, nestedPath);
@@ -156,8 +211,8 @@ test.each(["original", "renamed", "reused", "mixed"])(
       const unsaved = path.join(nestedPath, "result.txt");
       writeFileSync(unsaved, "do not lose\n");
 
-      const blocked = await capable.archiveWorkspace(workspaceId);
-      expect(blocked.archivedAt).toBeNull();
+      const blocked = await capable.archivePaseoWorktree({ worktreePath, scope: "worktree" });
+      expect(blocked.success).toBe(false);
       expect(blocked.warnings).toEqual([
         {
           code: "worktree.uncommitted_changes",
@@ -174,9 +229,8 @@ test.each(["original", "renamed", "reused", "mixed"])(
       expect(readFileSync(unsaved, "utf8")).toBe("do not lose\n");
 
       // An older client gets no warnings, so the archive keeps the folder instead.
-      const legacy = await ctx.client.archiveWorkspace(workspaceId);
+      const legacy = await ctx.client.archivePaseoWorktree({ worktreePath, scope: "worktree" });
       expect(legacy.error).toBeNull();
-      expect(legacy.archivedAt).toBeTruthy();
       expect(legacy.removedDirectory).toBe(false);
       expect(legacy.directoryLeftBehind?.path).toBe(worktreePath);
       expect(readFileSync(unsaved, "utf8")).toBe("do not lose\n");
@@ -187,10 +241,10 @@ test.each(["original", "renamed", "reused", "mixed"])(
   60_000,
 );
 
-test("archive retains a nested worktree when Git cannot read its config", async () => {
+test("worktree archive retains a nested worktree when Git cannot read its config", async () => {
   const capable = await connectCapableClient();
   try {
-    const { workspaceId, nestedPath } = await createNestedWorktree(capable);
+    const { worktreePath, nestedPath } = await createNestedWorktree(capable);
     const unsaved = path.join(nestedPath, "result.txt");
     writeFileSync(unsaved, "keep me\n");
     execFileSync("git", ["config", "extensions.worktreeConfig", "true"], { cwd: nestedPath });
@@ -200,12 +254,12 @@ test("archive retains a nested worktree when Git cannot read its config", async 
     }).trim();
     writeFileSync(path.join(gitDir, "config.worktree"), "[broken\n");
 
-    const blocked = await capable.archiveWorkspace(workspaceId);
-    expect(blocked.archivedAt).toBeNull();
-    expect(blocked.error).toContain("Git could not check");
+    const blocked = await capable.archivePaseoWorktree({ worktreePath, scope: "worktree" });
+    expect(blocked.success).toBe(false);
+    expect(blocked.error?.message).toContain("Git could not check");
     expect(readFileSync(unsaved, "utf8")).toBe("keep me\n");
 
-    const legacy = await ctx.client.archiveWorkspace(workspaceId);
+    const legacy = await ctx.client.archivePaseoWorktree({ worktreePath, scope: "worktree" });
     expect(legacy.removedDirectory).toBe(false);
     expect(readFileSync(unsaved, "utf8")).toBe("keep me\n");
   } finally {
@@ -213,19 +267,19 @@ test("archive retains a nested worktree when Git cannot read its config", async 
   }
 }, 60_000);
 
-test("archive removes a worktree whose nested worktree is clean", async () => {
+test("worktree archive removes a worktree whose nested worktree is clean", async () => {
   const capable = await connectCapableClient();
   try {
-    const { workspaceId, worktreePath } = await createNestedWorktree(capable);
-    const archived = await capable.archiveWorkspace(workspaceId);
-    expect(archived).toMatchObject({ error: null, archivedAt: expect.any(String) });
+    const { worktreePath } = await createNestedWorktree(capable);
+    const archived = await capable.archivePaseoWorktree({ worktreePath, scope: "worktree" });
+    expect(archived).toMatchObject({ error: null, removedDirectory: true });
     expect(existsSync(worktreePath)).toBe(false);
   } finally {
     await capable.close();
   }
 }, 60_000);
 
-test("dirty worktree non-forced archive blocks capable client with zero mutations, while legacy client keeps legacy behavior", async () => {
+test("dirty worktree non-forced removal blocks capable client with zero mutations, while legacy client keeps legacy behavior", async () => {
   const repoDir = createGitRepo();
   const capable = await connectCapableClient();
   try {
@@ -247,10 +301,10 @@ test("dirty worktree non-forced archive blocks capable client with zero mutation
     });
     expect(terminal.terminal?.id).toBeTruthy();
 
-    // Capable client: non-forced archive is blocked with nothing changed.
-    const blocked = await capable.archiveWorkspace(workspaceId);
-    expect(blocked.archivedAt).toBeNull();
-    expect(blocked.error).toBe("1 file has uncommitted changes that will be deleted.");
+    // Capable client: non-forced removal is blocked with nothing changed.
+    const blocked = await capable.archivePaseoWorktree({ worktreePath, scope: "worktree" });
+    expect(blocked.success).toBe(false);
+    expect(blocked.error?.message).toBe("1 file has uncommitted changes that will be deleted.");
     expect(blocked.warnings).toEqual([
       {
         code: "worktree.uncommitted_changes",
@@ -267,9 +321,11 @@ test("dirty worktree non-forced archive blocks capable client with zero mutation
     expect(readFileSync(dirtyFile, "utf8")).toBe("do not lose\n");
 
     // Legacy client (without workspace_archive_warnings capability): preserves legacy behavior.
-    const legacyArchived = await ctx.client.archiveWorkspace(workspaceId);
+    const legacyArchived = await ctx.client.archivePaseoWorktree({
+      worktreePath,
+      scope: "worktree",
+    });
     expect(legacyArchived.error).toBeNull();
-    expect(legacyArchived.archivedAt).toBeTruthy();
     expect(legacyArchived.removedDirectory).toBe(false);
     expect(legacyArchived.directoryLeftBehind).toEqual({
       path: worktreePath,
@@ -395,12 +451,10 @@ test("failed WorktreeTeardownError surfaces in directoryLeftBehind (#8599)", asy
       action: "branch-off",
       refName: "main",
     });
-    const workspaceId = created.workspace!.id;
     const worktreePath = created.workspace!.workspaceDirectory;
 
-    const archived = await capable.archiveWorkspace(workspaceId);
+    const archived = await capable.archivePaseoWorktree({ worktreePath, scope: "worktree" });
     expect(archived.error).toBeNull();
-    expect(archived.archivedAt).toBeTruthy();
     expect(archived.removedDirectory).toBe(false);
     expect(archived.directoryLeftBehind).toEqual({
       path: worktreePath,
@@ -412,7 +466,7 @@ test("failed WorktreeTeardownError surfaces in directoryLeftBehind (#8599)", asy
   }
 }, 30_000);
 
-test("CLI workspace archive and worktree archive exit 1 with *_ARCHIVE_BLOCKED and succeed with --force", async () => {
+test("CLI workspace archive keeps a dirty worktree, and worktree archive exits 1 until --force", async () => {
   const repoDir = createGitRepo();
   const capable = await connectCapableClient();
   try {
@@ -426,28 +480,9 @@ test("CLI workspace archive and worktree archive exit 1 with *_ARCHIVE_BLOCKED a
     const wt1 = created1.workspace!.workspaceDirectory;
     writeFileSync(path.join(wt1, "dirty.txt"), "keep\n");
 
-    const blockedWs = await runCli(["workspace", "archive", ws1, "--json"], repoDir);
-    expect(blockedWs.exitCode).toBe(1);
-    const blockedWsJson = JSON.parse(blockedWs.stderr);
-    expect(blockedWsJson.error.code).toBe("WORKSPACE_ARCHIVE_BLOCKED");
-    expect(blockedWsJson.error.message).toContain(
-      "Nothing was changed. Re-run with --force to archive anyway.",
-    );
-    expect(blockedWsJson.error.details).toEqual({
-      workspaceId: ws1,
-      warnings: [
-        {
-          code: "worktree.uncommitted_changes",
-          params: { files: 1, additions: 1, deletions: 0 },
-          message: "1 file has uncommitted changes that will be deleted.",
-        },
-      ],
-    });
-    expect(existsSync(wt1)).toBe(true);
-
-    const forcedWs = await runCli(["workspace", "archive", ws1, "--force", "--json"], repoDir);
-    expect(forcedWs.exitCode).toBe(0);
-    expect(existsSync(wt1)).toBe(false);
+    const archivedWs = await runCli(["workspace", "archive", ws1, "--json"], repoDir);
+    expect(archivedWs.exitCode).toBe(0);
+    expect(readFileSync(path.join(wt1, "dirty.txt"), "utf8")).toBe("keep\n");
 
     const created2 = await capable.createPaseoWorktree({
       cwd: repoDir,
@@ -485,73 +520,35 @@ async function activeWorkspaceIds(client: DaemonClient): Promise<string[]> {
   return (await client.fetchWorkspaces()).entries.map((entry) => entry.id);
 }
 
-test("an empty projectless workspace archives silently, and Undo and Restore recreate its folder", async () => {
+test("a projectless workspace archives silently, and Undo and Restore reopen its folder with its files", async () => {
   const capable = await connectCapableClient();
   try {
-    const { workspaceId, directory } = await createProjectlessWorkspace(capable, "Empty chat");
-    expect(readdirSync(directory)).toEqual([]);
-
-    const inspected = await capable.inspectWorkspaceArchive([workspaceId]);
-    expect(inspected.results).toEqual([{ workspaceId, warnings: [], error: null }]);
+    const { workspaceId, directory } = await createProjectlessWorkspace(capable, "Chat");
+    writeFileSync(path.join(directory, "notes.txt"), "do not lose\n");
 
     const archived = await capable.archiveWorkspace(workspaceId);
     expect(archived.error).toBeNull();
     expect(archived.warnings ?? []).toEqual([]);
-    expect(archived.removedDirectory).toBe(true);
+    expect(archived.removedDirectory).toBe(false);
     expect(archived.directoryLeftBehind).toBeUndefined();
-    expect(existsSync(directory)).toBe(false);
+    expect(readFileSync(path.join(directory, "notes.txt"), "utf8")).toBe("do not lose\n");
     expect(await activeWorkspaceIds(capable)).not.toContain(workspaceId);
 
     await capable.undoWorkspaceArchive(workspaceId);
-    expect(existsSync(directory)).toBe(true);
-    expect(readdirSync(directory)).toEqual([]);
+    expect(readdirSync(directory)).toEqual(["notes.txt"]);
     expect(await activeWorkspaceIds(capable)).toContain(workspaceId);
 
     await capable.archiveWorkspace(workspaceId);
-    expect(existsSync(directory)).toBe(false);
+    await capable.restoreWorkspace(workspaceId);
+    expect(readdirSync(directory)).toEqual(["notes.txt"]);
+
+    // Restore still recreates a folder that was deleted outside Paseo.
+    await capable.archiveWorkspace(workspaceId);
+    rmSync(directory, { recursive: true });
     await expect(capable.inspectWorkspaceRecovery(workspaceId)).resolves.toMatchObject({
       kind: "recoverable",
       action: "recreate_directory",
     });
-    await capable.restoreWorkspace(workspaceId);
-    expect(readdirSync(directory)).toEqual([]);
-    expect(await activeWorkspaceIds(capable)).toContain(workspaceId);
-  } finally {
-    await capable.close();
-  }
-}, 30_000);
-
-test("a non-empty projectless workspace blocks until forced, then Restore recreates it empty", async () => {
-  const capable = await connectCapableClient();
-  try {
-    const { workspaceId, directory } = await createProjectlessWorkspace(capable, "Has work");
-    writeFileSync(path.join(directory, "notes.txt"), "do not lose\n");
-    execFileSync("git", ["init", "-b", "main"], { cwd: directory, stdio: "pipe" });
-    const message = "This workspace's folder contains 2 items that will be permanently deleted.";
-
-    // The app asks first and only archives once the host has listed what it would delete.
-    const inspected = await capable.inspectWorkspaceArchive([workspaceId]);
-    expect(inspected.results).toEqual([
-      {
-        workspaceId,
-        warnings: [{ code: "directory.not_empty", params: { entries: 2 }, message }],
-        error: null,
-      },
-    ]);
-
-    const blocked = await capable.archiveWorkspace(workspaceId);
-    expect(blocked.archivedAt).toBeNull();
-    expect(blocked.warnings).toEqual([
-      { code: "directory.not_empty", params: { entries: 2 }, message },
-    ]);
-    expect(readFileSync(path.join(directory, "notes.txt"), "utf8")).toBe("do not lose\n");
-    expect(await activeWorkspaceIds(capable)).toContain(workspaceId);
-
-    const forced = await capable.archiveWorkspace(workspaceId, undefined, { force: true });
-    expect(forced.error).toBeNull();
-    expect(forced.removedDirectory).toBe(true);
-    expect(existsSync(directory)).toBe(false);
-
     await capable.restoreWorkspace(workspaceId);
     expect(readdirSync(directory)).toEqual([]);
     expect(await activeWorkspaceIds(capable)).toContain(workspaceId);
@@ -576,7 +573,6 @@ test("a client without workspace_archive_warnings never loses a non-empty projec
       expect(archived.error).toBeNull();
       expect(archived.archivedAt).toBeTruthy();
       expect(archived.removedDirectory).toBe(false);
-      expect(archived.directoryLeftBehind?.path).toBe(directory);
       expect(readFileSync(path.join(directory, "src", "app.ts"), "utf8")).toBe("keep\n");
     } finally {
       await legacy.close();

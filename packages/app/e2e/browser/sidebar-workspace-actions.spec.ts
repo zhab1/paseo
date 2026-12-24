@@ -45,11 +45,7 @@ import {
   workspaceRowTestId,
 } from "../support/helpers/sidebar";
 import { withCleanups } from "../support/helpers/sidebar-views";
-import {
-  workspaceRow as archiveWorkspaceRow,
-  createGatedTeardown,
-  pressArchiveShortcut,
-} from "../support/helpers/workspace-archive-undo";
+import { pressArchiveShortcut } from "../support/helpers/workspace-archive-undo";
 import { openFilesPanel } from "../support/helpers/workspace-tabs";
 import {
   expectReconnectingToastGone,
@@ -1288,50 +1284,35 @@ async function runArchiveShortcutJourney(page: Page, project: SeededWorkspace): 
   });
 }
 
-async function runConcurrentArchiveTeardownJourney(page: Page): Promise<void> {
-  const teardown = createGatedTeardown();
-  const project = await seedWorkspace({
-    repoPrefix: "archive-shortcut-teardown-",
-    repo: { paseoConfig: teardown.paseoConfig },
-  });
+async function runConcurrentArchiveJourney(page: Page): Promise<void> {
+  const gate = await getOrInstallDaemonWebSocketGate(page);
+  const first = await seedWorkspace({ repoPrefix: "archive-shortcut-held-" });
   const next = await seedWorkspace({ repoPrefix: "archive-shortcut-next-" });
+  const heldArchive = gate.routeClientRequests(
+    (request) =>
+      request.type === "archive_workspace_request" && request.workspaceId === first.workspaceId
+        ? "hold"
+        : null,
+    "",
+  );
   await withCleanups(
     async () => {
-      const { workspace: worktree, error } = await project.client.createWorkspace({
-        source: {
-          kind: "worktree",
-          cwd: project.repoPath,
-          worktreeSlug: "archive-shortcut-teardown",
-        },
-      });
-      if (!worktree) throw new Error(error ?? "Could not seed the worktree");
       await gotoAppShell(page);
 
-      await test.step("start the first archive and wait for its teardown", async () => {
-        const row = archiveWorkspaceRow(page, worktree.id);
-        await expect(row).toBeVisible({ timeout: 30_000 });
-        await row.click();
-        await expect(page).toHaveURL((url) => url.pathname.endsWith(`/workspace/${worktree.id}`), {
-          timeout: 30_000,
-        });
+      await test.step("start the first archive and hold it", async () => {
+        await openWorkspaceFromSidebar(page, first.workspaceId);
         await pressArchiveShortcut(page);
-        await teardown.expectStarted();
+        await heldArchive.waitForHeldRequest();
       });
 
       await test.step("archive the second workspace before the first archive finishes", async () => {
-        const row = archiveWorkspaceRow(page, next.workspaceId);
-        await expect(row).toBeVisible({ timeout: 30_000 });
-        await row.click();
-        await expect(page).toHaveURL(
-          (url) => url.pathname.endsWith(`/workspace/${next.workspaceId}`),
-          { timeout: 30_000 },
-        );
+        await openWorkspaceFromSidebar(page, next.workspaceId);
         const url = page.url();
         await pressArchiveShortcut(page);
         await expectArchived(page, next, next.workspaceId, url);
       });
     },
-    () => [async () => teardown.release(), () => project.cleanup(), () => next.cleanup()],
+    () => [async () => void heldArchive.release(), () => first.cleanup(), () => next.cleanup()],
   );
 }
 
@@ -1585,10 +1566,10 @@ test.describe("Sidebar workspace keyboard shortcuts", () => {
     );
   });
 
-  test("archives a different workspace while the first worktree is still tearing down", async ({
+  test("archives a different workspace while the first archive is still running", async ({
     page,
   }) => {
-    await runConcurrentArchiveTeardownJourney(page);
+    await runConcurrentArchiveJourney(page);
   });
 });
 

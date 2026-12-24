@@ -263,6 +263,7 @@ describe("archiveByScope", () => {
             kind === "workspace"
               ? { kind, workspaceId }
               : { kind, targetPath: restored.worktreePath },
+          removeBacking: true,
           requestId: "archive-external",
         },
       );
@@ -272,7 +273,7 @@ describe("archiveByScope", () => {
     },
   );
 
-  test("workspace scope archives the record and removes the directory on last reference", async () => {
+  test("workspace scope archives the record and keeps the directory on last reference", async () => {
     const { tempDir, repoDir } = createGitRepo();
     const paseoHome = path.join(tempDir, ".paseo");
     const worktree = await createPaseoOwnedWorktree(repoDir, paseoHome, "last-ref-workspace");
@@ -297,9 +298,9 @@ describe("archiveByScope", () => {
 
     assertArchiveResult(result, {
       archivedWorkspaceIds: [workspaceId],
-      removedDirectory: true,
+      removedDirectory: false,
     });
-    expect(existsSync(worktree.worktreePath)).toBe(false);
+    expect(existsSync(worktree.worktreePath)).toBe(true);
   });
 
   test("workspace scope archives the record but leaves a plugin-placed directory whose marker is gone", async () => {
@@ -331,6 +332,7 @@ describe("archiveByScope", () => {
     );
     const result = await archiveByScope(dependencies, {
       scope: { kind: "workspace", workspaceId },
+      removeBacking: true,
       requestId: "req-unproven-workspace",
     });
 
@@ -408,7 +410,11 @@ describe("archiveByScope", () => {
           },
         ],
       }),
-      { scope: { kind: "workspace", workspaceId }, requestId: "req-registry-proven-workspace" },
+      {
+        scope: { kind: "workspace", workspaceId },
+        removeBacking: true,
+        requestId: "req-registry-proven-workspace",
+      },
     );
 
     assertArchiveResult(result, { archivedWorkspaceIds: [workspaceId], removedDirectory: true });
@@ -416,7 +422,7 @@ describe("archiveByScope", () => {
     expect(existsSync(worktree.worktreePath)).toBe(false);
   });
 
-  test("workspace scope runs teardown while keeping a directory referenced by a sibling", async () => {
+  test("workspace scope skips teardown while a sibling keeps the directory", async () => {
     const { tempDir, repoDir } = createGitRepo();
     writeFileSync(
       path.join(repoDir, "paseo.json"),
@@ -448,6 +454,7 @@ describe("archiveByScope", () => {
       }),
       {
         scope: { kind: "workspace", workspaceId: workspaceA },
+        removeBacking: true,
         requestId: "req-sibling-workspace",
       },
     );
@@ -457,7 +464,7 @@ describe("archiveByScope", () => {
       removedDirectory: false,
     });
     expect(existsSync(worktree.worktreePath)).toBe(true);
-    expect(readFileSync(path.join(repoDir, "shared-teardown.log"), "utf8")).toBe("ok");
+    expect(existsSync(path.join(repoDir, "shared-teardown.log"))).toBe(false);
   });
 
   test("workspace scope skips teardown while repository automation is blocked", async () => {
@@ -503,6 +510,7 @@ describe("archiveByScope", () => {
 
     const result = await archiveByScope(deps, {
       scope: { kind: "workspace", workspaceId },
+      removeBacking: true,
       requestId: "req-blocked-teardown",
     });
 
@@ -574,6 +582,7 @@ describe("archiveByScope", () => {
 
       const result = await archiveByScope(deps, {
         scope: { kind: "workspace", workspaceId },
+        removeBacking: true,
         requestId: "req-untrusted-record",
       });
 
@@ -595,6 +604,7 @@ describe("archiveByScope", () => {
 
       const result = await archiveByScope(deps, {
         scope: { kind: "workspace", workspaceId },
+        removeBacking: true,
         requestId: "req-fresh-reused-slug",
       });
 
@@ -638,6 +648,7 @@ describe("archiveByScope", () => {
 
       const fresh = await archiveByScope(deps, {
         scope: { kind: "workspace", workspaceId: freshWorkspaceId },
+        removeBacking: true,
         requestId: "req-archive-fresh",
       });
       expect(fresh.archivedWorkspaceIds).toEqual([freshWorkspaceId]);
@@ -657,6 +668,7 @@ describe("archiveByScope", () => {
 
       const result = await archiveByScope(deps, {
         scope: { kind: "workspace", workspaceId },
+        removeBacking: true,
         requestId: "req-retained-metadata",
       });
 
@@ -694,6 +706,7 @@ describe("archiveByScope", () => {
 
       const second = await archiveByScope(deps, {
         scope: { kind: "workspace", workspaceId: keptSiblingId },
+        removeBacking: true,
         requestId: "req-pre-upgrade-second",
       });
       expect(second.removedDirectory).toBe(true);
@@ -809,6 +822,7 @@ describe("archiveByScope", () => {
 
         const finalArchive = await archiveByScope(deps, {
           scope: { kind: "workspace", workspaceId: ws2.workspaceId },
+          removeBacking: true,
           requestId: `req-${order}-ws2`,
         });
         expect(finalArchive.removedDirectory).toBe(true);
@@ -838,6 +852,7 @@ describe("archiveByScope", () => {
 
       const result = await archiveByScope(deps, {
         scope: { kind: "workspace", workspaceId: nestedWorkspaceId },
+        removeBacking: true,
         requestId: "req-shared-blocked-sibling",
       });
 
@@ -929,6 +944,7 @@ describe("archiveByScope", () => {
       }),
       {
         scope: { kind: "workspace", workspaceId: sourceWorkspaceId },
+        removeBacking: true,
         requestId: "req-subdirectory-sibling",
       },
     );
@@ -971,6 +987,7 @@ describe("archiveByScope", () => {
       }),
       {
         scope: { kind: "workspace", workspaceId: subdirectoryWorkspaceId },
+        removeBacking: true,
         requestId: "req-subdirectory-target",
       },
     );
@@ -1025,6 +1042,7 @@ describe("archiveByScope", () => {
       }),
       {
         scope: { kind: "workspace", workspaceId },
+        removeBacking: true,
         requestId: "req-nested-teardown",
       },
     );
@@ -1132,6 +1150,7 @@ describe("archiveByScope", () => {
       }),
       {
         scope: { kind: "workspace", workspaceId },
+        removeBacking: true,
         requestId: "req-local-checkout",
       },
     );
@@ -1448,6 +1467,7 @@ describe("archiveByScope", () => {
 
     const result = await archiveByScope(deps, {
       scope: { kind: "workspace", workspaceId: targetWorkspaceId },
+      removeBacking: true,
       requestId: "req-snapshot-scope",
     });
 
@@ -1629,6 +1649,7 @@ describe("archiveByScope cancellation", () => {
 
     const archive = archiveByScope(deps, {
       scope: { kind: "workspace", workspaceId },
+      removeBacking: true,
       requestId: "req-cancel-record",
       signal: controller.signal,
     });
@@ -1843,6 +1864,7 @@ test.each(["outer", "inner"])(
 
     const result = await archiveByScope(deps, {
       scope: { kind: "workspace", workspaceId: "ws-team" },
+      removeBacking: true,
       requestId: "archive-outer",
     });
 
@@ -1886,6 +1908,7 @@ test("removes only the empty managed directory, never the enclosing Paseo worktr
 
   const result = await archiveByScope(deps, {
     scope: { kind: "workspace", workspaceId: "wks_1111111111111111" },
+    removeBacking: true,
     requestId: "archive-managed-inside-worktree",
   });
 

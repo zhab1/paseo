@@ -122,9 +122,7 @@ async function createMergedPullRequestScenario(): Promise<MergedPullRequestScena
         await expect
           .poll(() => agentClient.fetchAgent({ agentId: agent.id }), { timeout: 30_000 })
           .toMatchObject({ agent: { archivedAt: expect.any(String) } });
-        await expect
-          .poll(() => existsSync(workspace.workspaceDirectory), { timeout: 30_000 })
-          .toBe(false);
+        expect(existsSync(workspace.workspaceDirectory)).toBe(true);
       },
       refreshMergedPullRequest: async () => {
         const refresh = await workspaceClient.checkoutRefresh(workspace.workspaceDirectory);

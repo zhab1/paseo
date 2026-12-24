@@ -315,7 +315,7 @@ test("ordinary Hub requests survive daemon restart and restore an archived works
       requestId: "ordinary-archive",
     }),
   ).toMatchObject({ payload: { error: null, archivedAt: expect.any(String) } });
-  expect((await hub.worktreeState(agent.cwd)).exists).toBe(false);
+  expect((await hub.worktreeState(agent.cwd)).exists).toBe(true);
   expect(
     await hub.requestOrdinary({
       type: "workspace.recovery.inspect.request",
@@ -491,7 +491,7 @@ test("Hub creates and archives distinct local workspaces for classifier and work
   expect(await hub.archivedWorkspaceAt(workerWorkspaceId!)).toEqual(expect.any(String));
 });
 
-test("Hub archives a running execution's Paseo-created worktree", async () => {
+test("Hub archives a running execution and keeps its Paseo-created worktree", async () => {
   const hub = await launchRelationship();
   hub.beginOwnedCreate("worktree-create", "execution-worktree", {
     worktree: { mode: "branch-off", newBranch: "hub-created-worktree", base: "main" },
@@ -512,7 +512,7 @@ test("Hub archives a running execution's Paseo-created worktree", async () => {
   expect(worktreeCwd).not.toBe(hub.repoRoot());
   expect(duringRun).toEqual({ exists: true, listed: true });
   expect(response).toMatchObject({ success: true, error: null, action: "archive" });
-  expect(afterArchive).toEqual({ exists: false, listed: false });
+  expect(afterArchive).toEqual({ exists: true, listed: true });
   expect(workspaceId).toEqual(expect.any(String));
   expect(await hub.archivedWorkspaceAt(workspaceId!)).toEqual(expect.any(String));
   expect(await hub.ownedAgentArchivedAt(worktreeCreated.payload.agentId!)).toEqual(
@@ -578,7 +578,7 @@ test("archiving a second same-slug execution leaves the first worktree intact", 
   expect(hub.pathsReferToSameLocation(reused.payload.agent!.cwd, worktreeCwd)).toBe(false);
   expect(hub.pathsReferToSameLocation(reused.payload.agent!.cwd, secondWorktreeCwd)).toBe(true);
   expect(await hub.worktreeState(worktreeCwd)).toEqual({ exists: true, listed: true });
-  expect(await hub.worktreeState(secondWorktreeCwd)).toEqual({ exists: false, listed: false });
+  expect(await hub.worktreeState(secondWorktreeCwd)).toEqual({ exists: true, listed: true });
   expect(await hub.agentRemainsAvailable(original.payload.agentId!)).toBe(true);
   expect(await hub.ownedAgentArchivedAt(reused.payload.agentId!)).toEqual(expect.any(String));
   expect(await hub.ownedWorkspaceArchivedAt(reused.payload.agentId!)).toEqual(expect.any(String));
@@ -605,7 +605,7 @@ test("Hub resolves persisted execution ownership after daemon restart", async ()
   expect(await hub.ownedAgentArchivedAt(created.payload.agentId!)).toEqual(expect.any(String));
   expect(workspaceId).toEqual(expect.any(String));
   expect(await hub.archivedWorkspaceAt(workspaceId!)).toEqual(expect.any(String));
-  expect(await hub.worktreeState(worktreeCwd)).toEqual({ exists: false, listed: false });
+  expect(await hub.worktreeState(worktreeCwd)).toEqual({ exists: true, listed: true });
 }, 60_000);
 
 test("Hub treats missing and foreign executions as already controlled without exposing ownership", async () => {
@@ -626,7 +626,7 @@ test("Hub treats missing and foreign executions as already controlled without ex
   expect(await hub.agentRemainsAvailable(foreignAgentId)).toBe(true);
 });
 
-test("Hub archive control leaves a dirty execution worktree active and returns the warning summary", async () => {
+test("Hub archive control keeps a dirty execution worktree's files", async () => {
   const { writeFileSync, existsSync } = await import("node:fs");
   const path = await import("node:path");
   const hub = await launchRelationship();
@@ -643,15 +643,9 @@ test("Hub archive control leaves a dirty execution worktree active and returns t
 
   const response = await hub.archiveExecution("execution-dirty-worktree", "archive-dirty-worktree");
 
-  expect(response).toEqual({
-    requestId: "archive-dirty-worktree",
-    executionId: "execution-dirty-worktree",
-    action: "archive",
-    success: false,
-    error: "1 file has uncommitted changes that will be deleted.",
-  });
+  expect(response).toMatchObject({ success: true, error: null, action: "archive" });
   expect(workspaceId).toEqual(expect.any(String));
-  expect(await hub.archivedWorkspaceAt(workspaceId!)).toBeNull();
+  expect(await hub.archivedWorkspaceAt(workspaceId!)).toEqual(expect.any(String));
   expect(await hub.worktreeState(worktreeCwd)).toEqual({ exists: true, listed: true });
   expect(existsSync(dirtyFile)).toBe(true);
 });

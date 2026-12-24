@@ -1631,7 +1631,9 @@ test.each([false, true])(
         created.workspace!.id,
       );
       // The hook creates an untracked fixture. This flow needs to restore after disk removal.
-      const archived = await client.archiveWorkspace(created.workspace!.id, undefined, {
+      const archived = await client.archivePaseoWorktree({
+        worktreePath: cwd,
+        scope: "worktree",
         force: true,
       });
       expect(archived.removedDirectory).toBe(true);

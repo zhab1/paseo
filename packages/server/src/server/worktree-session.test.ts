@@ -634,7 +634,12 @@ describe("create-agent worktree setup boundary", () => {
         projectConfigStore: createTestProjectConfigStore(),
         sessionLogger: createLogger(),
       },
-      { type: "paseo_worktree_archive_request", requestId: "req-archive", worktreePath },
+      {
+        type: "paseo_worktree_archive_request",
+        requestId: "req-archive",
+        worktreePath,
+        scope: "worktree",
+      },
     );
     expect(existsSync(worktreePath)).toBe(false);
     expect(existsSync(path.join(repoDir, teardownMarker))).toBe(false);
@@ -2038,7 +2043,7 @@ describe("handlePaseoWorktreeArchiveRequest worktree scope", () => {
     });
   });
 
-  test("default scope archives a single workspace record and removes the directory on last reference", async () => {
+  test("default scope archives a single workspace record and keeps the directory on last reference", async () => {
     const { tempDir, repoDir } = createGitRepo();
 
     const paseoHome = path.join(tempDir, ".paseo");
@@ -2103,7 +2108,7 @@ describe("handlePaseoWorktreeArchiveRequest worktree scope", () => {
     );
 
     expect(archivedWorkspaceRecords).toEqual([workspaceId]);
-    expect(existsSync(created.worktreePath)).toBe(false);
+    expect(existsSync(created.worktreePath)).toBe(true);
     expect(
       emitted.find((message) => message.type === "paseo_worktree_archive_response"),
     ).toMatchObject({
@@ -2193,7 +2198,7 @@ describe("handlePaseoWorktreeArchiveRequest worktree scope", () => {
     });
   });
 
-  test("ignores deleteWorktreeFromDisk:true and derives directory removal from remaining references", async () => {
+  test("ignores deleteWorktreeFromDisk:true for a workspace archive", async () => {
     const { tempDir, repoDir } = createGitRepo();
 
     const paseoHome = path.join(tempDir, ".paseo");
@@ -2249,8 +2254,7 @@ describe("handlePaseoWorktreeArchiveRequest worktree scope", () => {
       sessionLogger: createLogger(),
     };
 
-    // First archive: a sibling workspace still references the directory, so the
-    // retained deleteWorktreeFromDisk:true flag must NOT force removal.
+    // First archive: a sibling workspace still references the directory.
     await handlePaseoWorktreeArchiveRequest(deps, {
       type: "paseo_worktree_archive_request",
       requestId: "req-delete-flag-first",
@@ -2268,8 +2272,7 @@ describe("handlePaseoWorktreeArchiveRequest worktree scope", () => {
 
     archivedWorkspaceRecords.length = 0;
 
-    // Second archive: last reference, so removal is derived even though the flag
-    // is still ignored.
+    // Second archive: last reference, and the flag still does not remove the directory.
     await handlePaseoWorktreeArchiveRequest(deps, {
       type: "paseo_worktree_archive_request",
       requestId: "req-delete-flag-second",
@@ -2281,7 +2284,7 @@ describe("handlePaseoWorktreeArchiveRequest worktree scope", () => {
     });
 
     expect(archivedWorkspaceRecords).toEqual([workspaceB]);
-    expect(existsSync(sharedCwd)).toBe(false);
+    expect(existsSync(sharedCwd)).toBe(true);
     expect(
       emitted.filter((message) => message.type === "paseo_worktree_archive_response"),
     ).toHaveLength(2);

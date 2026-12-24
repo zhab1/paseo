@@ -81,7 +81,7 @@ test.describe("Worktree restore after daemon restart", () => {
     );
   }
 
-  test("after archiving a worktree and restarting the daemon, the archived workspace keeps the worktree branch (not main) and restores its committed changes", async ({
+  test("after removing a worktree and restarting the daemon, the archived workspace keeps the worktree branch (not main) and restores its committed changes", async ({
     page,
   }) => {
     // A paseo worktree is cut on its own branch named after the slug, and the
@@ -109,8 +109,10 @@ test.describe("Worktree restore after daemon restart", () => {
     });
     expect(existsSync(worktree.workspaceDirectory)).toBe(true);
 
-    // Archive through the default production path (no scope): the worktree dir is deleted.
-    await archiveWorkspaceFromDaemon(worktreeClient, worktree.workspaceDirectory);
+    // Remove the worktree, so the restore below has to recreate it from the saved branch.
+    await archiveWorkspaceFromDaemon(worktreeClient, worktree.workspaceDirectory, {
+      scope: "worktree",
+    });
     await expectDirectoryPresence(worktree.workspaceDirectory, false);
 
     // Restart this spec's daemon on the same home and port so it rebuilds all

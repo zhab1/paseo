@@ -543,12 +543,13 @@ test("archiving a worktree shuts down terminals and removes its final workspace 
 
   const archive = await ctx.client.archivePaseoWorktree({
     worktreePath: agent.cwd,
+    scope: "worktree",
   });
   expect(archive.error).toBeNull();
   expect(archive.success).toBe(true);
   expect(archive.removedAgents).toContain(agent.id);
 
-  // The final workspace reference owns teardown and backing-worktree removal.
+  // Removing the worktree runs teardown and deletes the backing directory.
   expect(existsSync(agent.cwd)).toBe(false);
   expect(readFileSync(teardownMarkerPath, "utf8").trim()).toBe(agent.cwd);
 

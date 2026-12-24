@@ -44,7 +44,7 @@ test("restore an archived worktree, then unarchive its completed Codex agent", a
   await test.step("3. Archive the workspace from its sidebar menu", async () => {
     await codexRestore.archiveWorkspaceFromSidebar();
   });
-  await test.step("4. Assert workspace and agent are archived and the worktree is removed", async () => {
+  await test.step("4. Assert workspace and agent are archived and the worktree stays", async () => {
     await codexRestore.expectWorkspaceAndAgentArchived();
   });
   await test.step("5. Open the archived workspace from the sidebar Archived group", async () => {

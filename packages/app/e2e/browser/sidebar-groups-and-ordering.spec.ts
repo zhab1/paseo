@@ -1494,14 +1494,14 @@ async function runNoProjectJourney(page: Page): Promise<void> {
         await expect(pinned).toHaveCount(0);
       });
 
-      await test.step("an empty workspace archives without asking, and Undo recreates its folder", async () => {
+      await test.step("an empty workspace archives without asking, and Undo reopens its folder", async () => {
         const scratch = await host.createWorkspace("Empty scratch");
         await expectInNoProjectGroup(page, scratch);
         const dialogs = recordDialogs(page);
         await openNoProjectWorkspace(page, scratch);
         await pressArchiveShortcut(page);
         await expectWorkspaceAbsentFromSidebar(page, scratch.workspaceId);
-        await expectDirectoryPresence(scratch.directory, false);
+        await expectDirectoryPresence(scratch.directory, true);
         expect(dialogs).toEqual([]);
 
         await undoButton(page).click();
@@ -1512,7 +1512,7 @@ async function runNoProjectJourney(page: Page): Promise<void> {
         page.removeAllListeners("dialog");
       });
 
-      await test.step("a workspace with files asks first and Undo brings back an empty folder", async () => {
+      await test.step("a workspace with files asks first and Undo reopens it with its files", async () => {
         await openNoProjectWorkspace(page, notes);
         const cancelled = await pressArchiveShortcutAnswering(page, "dismiss");
         expect(cancelled.message()).toContain(`Archive "${notes.title}"?`);
@@ -1522,19 +1522,17 @@ async function runNoProjectJourney(page: Page): Promise<void> {
 
         await pressArchiveShortcutAnswering(page, "accept");
         await expectWorkspaceAbsentFromSidebar(page, notes.workspaceId);
-        await expectDirectoryPresence(notes.directory, false);
+        expect(readdirSync(notes.directory).sort()).toEqual([".git", "notes.md"]);
 
         await undoButton(page).click();
         await expectInNoProjectGroup(page, notes);
-        await expectDirectoryPresence(notes.directory, true);
-        expect(readdirSync(notes.directory)).toEqual([]);
+        expect(readdirSync(notes.directory).sort()).toEqual([".git", "notes.md"]);
       });
 
       await test.step("an archived workspace shows in Archived without a project and restores with its folder", async () => {
         await openNoProjectWorkspace(page, notes);
-        await pressArchiveShortcut(page);
+        await pressArchiveShortcutAnswering(page, "accept");
         await expectWorkspaceAbsentFromSidebar(page, notes.workspaceId);
-        await expectDirectoryPresence(notes.directory, false);
 
         await openArchivedTabFromSidebarFooter(page);
         const row = archivedResult(page, notes.workspaceId);

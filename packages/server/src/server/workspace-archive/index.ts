@@ -82,6 +82,11 @@ export interface WorkspaceArchiveRequest {
   // COMPAT(workspaceArchiveWarnings): added in v0.22.0, remove after 2027-06-15 once client floor >= v0.22.0.
   // Clients without workspace_archive_warnings skip built-in checks and rely on non-forced backing.dispose.
   skipBuiltInChecks?: boolean;
+  /**
+   * Set by project removal, which deletes the backing with its workspaces. Worktree scope always
+   * deletes it. Archiving a workspace by itself keeps it, with or without `force`.
+   */
+  removeBacking?: boolean;
 }
 
 export interface WorkspaceArchiveOptions {
@@ -282,10 +287,12 @@ export function createWorkspaceArchive(
       checkpoint();
       const target = await resolveArchiveTarget(dependencies, request.scope);
       const targetWorkspaceIds = target.workspaceIds;
+      const removeBacking = request.scope.kind === "worktree" || request.removeBacking === true;
 
       // Run the safety check phase inside the lane and backing gate before any mutation.
       if (!request.force) {
         const willDispose =
+          removeBacking &&
           target.backing !== null &&
           target.backing.ownedByPaseo &&
           (await isBackingUnreferenced(
@@ -357,6 +364,7 @@ export function createWorkspaceArchive(
         if (target.backing !== null) {
           const removal = await disposeBackingAfterRecordArchive({
             backing: target.backing,
+            removeBacking,
             dependencies,
             teardownTargets: target.teardownTargets,
             checkoutWorkspaceIds: target.checkoutWorkspaceIds,
@@ -414,6 +422,7 @@ export function createWorkspaceArchive(
         force,
         requestId: `${requestId}:${workspaceId}`,
         signal,
+        removeBacking: true,
       });
     const laneArchive = dependencies.workspaceArchiveOperations?.archive;
     if (laneArchive) {
@@ -422,6 +431,7 @@ export function createWorkspaceArchive(
         workspaceId,
         runArchive,
         force,
+        true,
       );
     }
     const result = await runArchive();
@@ -511,6 +521,7 @@ export function createWorkspaceArchive(
 
 async function disposeBackingAfterRecordArchive(input: {
   backing: WorkspaceBacking;
+  removeBacking: boolean;
   dependencies: ArchiveDependencies;
   teardownTargets: ReadonlyArray<{ workspaceId: string; cwd: string }>;
   checkoutWorkspaceIds: readonly string[];
@@ -527,11 +538,21 @@ async function disposeBackingAfterRecordArchive(input: {
   const { backing, dependencies, requestId, force, signal, checkpoint } = input;
 
   const archivedWorkspaceIdSet = new Set(input.archivedWorkspaceIds);
+  const isUnreferenced = async () =>
+    isBackingUnreferenced(
+      await dependencies.listActiveWorkspaces(),
+      backing.path,
+      archivedWorkspaceIdSet,
+      dependencies,
+    );
+  // While another workspace uses the directory, a removal keeps it like an ordinary archive does.
+  const removeBacking = input.removeBacking && (!backing.ownedByPaseo || (await isUnreferenced()));
   const prepared = await backing.prepareDisposal({
     teardownTargets: input.teardownTargets.filter((item) =>
       archivedWorkspaceIdSet.has(item.workspaceId),
     ),
     checkoutWorkspaceIds: input.checkoutWorkspaceIds,
+    removeBacking,
     requestId,
     checkpoint,
     caller: input.caller,
@@ -539,18 +560,11 @@ async function disposeBackingAfterRecordArchive(input: {
   if (prepared.status === "failed") {
     return { removedDirectory: false, directoryLeftBehind: prepared.directoryLeftBehind };
   }
-  if (!backing.ownedByPaseo) {
+  if (!removeBacking || !backing.ownedByPaseo) {
     return { removedDirectory: false };
   }
 
-  const remainingActive = await dependencies.listActiveWorkspaces();
-  const unreferenced = await isBackingUnreferenced(
-    remainingActive,
-    backing.path,
-    archivedWorkspaceIdSet,
-    dependencies,
-  );
-  if (!unreferenced) {
+  if (!(await isUnreferenced())) {
     return { removedDirectory: false };
   }
 
@@ -692,6 +706,9 @@ async function resolveArchiveTarget(
   const { backing } = createBackingFromDescriptor(
     {
       ...resolvedDescriptor,
+      // The record can be missing, or belong to an older worktree at this path.
+      worktreeManagerPluginId:
+        descriptor.worktreeManagerPluginId ?? resolvedDescriptor.worktreeManagerPluginId,
       untrustedSource: firstUntrustedSource(null, targetWorkspaces),
     },
     dependencies,

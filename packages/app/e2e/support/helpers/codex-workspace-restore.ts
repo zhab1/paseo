@@ -130,7 +130,7 @@ async function createCodexRestoreJourney(page: Page, client: SeedDaemonClient, i
       const target = created();
       await client.waitForFinish(target.agentId, 240_000);
       expect((await client.archiveWorkspace(target.workspaceId)).error).toBeNull();
-      await expect.poll(() => existsSync(target.cwd)).toBe(false);
+      expect(existsSync(target.cwd)).toBe(true);
       await expect
         .poll(() => client.fetchAgent({ agentId: target.agentId }))
         .toMatchObject({
@@ -151,7 +151,7 @@ async function createCodexRestoreJourney(page: Page, client: SeedDaemonClient, i
         .toMatchObject({
           agent: { archivedAt: expect.any(String) },
         });
-      await expect.poll(() => existsSync(target.cwd), { timeout: 30_000 }).toBe(false);
+      expect(existsSync(target.cwd)).toBe(true);
       await expect
         .poll(() => client.fetchWorkspaces())
         .not.toMatchObject({

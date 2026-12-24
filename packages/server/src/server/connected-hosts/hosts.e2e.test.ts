@@ -318,8 +318,12 @@ test("a routed API reports why its origin client closed", async () => {
   );
 });
 
-test("routed APIs receive archive warnings, so a non-forced archive keeps a non-empty directory", async () => {
-  const b = await daemon();
+test("routed APIs receive archive warnings, so a non-forced archive keeps a running agent", async () => {
+  const finish = Promise.withResolvers<void>();
+  cleanup.push(async () => finish.resolve());
+  const b = await daemon({
+    agentClients: createTestAgentClients({ beforeTurnComplete: () => finish.promise }),
+  });
   const wire = await hostWire(b);
   const local = new LocalDaemonClient({
     url: `ws://127.0.0.1:${b.port}/ws`,
@@ -332,7 +336,14 @@ test("routed APIs receive archive warnings, so a non-forced archive keeps a non-
   await local.connect();
   const created = await local.createWorkspace({ source: { kind: "managed_directory" } });
   const workspaceId = created.workspace!.id;
-  await writeFile(join(created.workspace!.workspaceDirectory, "notes.md"), "keep\n");
+  const agent = await local.createAgent({
+    provider: "claude",
+    model: "claude-test",
+    cwd: created.workspace!.workspaceDirectory,
+    workspaceId,
+    title: "Running agent",
+    initialPrompt: "Keep working",
+  });
   const a = await daemon();
   const { paseo } = await api(a);
   await paseo.hosts.add({ connection: wire.connection, label: "B" });
@@ -340,10 +351,8 @@ test("routed APIs receive archive warnings, so a non-forced archive keeps a non-
 
   const blocked = await remote.workspaces.archive(workspaceId);
   expect(blocked.archivedAt).toBeNull();
-  expect(blocked.warnings?.map((warning) => warning.code)).toEqual(["directory.not_empty"]);
-  expect(await readFile(join(created.workspace!.workspaceDirectory, "notes.md"), "utf8")).toBe(
-    "keep\n",
-  );
+  expect(blocked.warnings?.map((warning) => warning.code)).toEqual(["agents.running"]);
+  expect((await local.fetchAgent(agent.id))?.agent.status).toBe("running");
 
   const forced = await remote.workspaces.archive(workspaceId, { force: true });
   expect(forced.archivedAt).toBeTruthy();

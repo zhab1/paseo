@@ -2321,7 +2321,7 @@ describe("WorkspaceReconciliationService", () => {
     expect(workspaces.get("wks_3333333333333333")?.archivedAt).toEqual(expect.any(String));
   });
 
-  test("reconciling managed directories inside an enclosing Paseo worktree does not adopt it or delete it on archive, which removes only the empty managed folder, while detecting local git init", async () => {
+  test("reconciling managed directories inside an enclosing Paseo worktree does not adopt it or delete it on project removal, which removes only the empty managed folder, while detecting local git init", async () => {
     const tempRoot = realpathSync(
       mkdtempSync(path.join(tmpdir(), "reconcile-enclosing-worktree-")),
     );
@@ -2430,6 +2430,7 @@ describe("WorkspaceReconciliationService", () => {
         {
           scope: { kind: "workspace", workspaceId: "wks_4444444444444444" },
           requestId: "archive-first",
+          removeBacking: true,
         },
       );
       expect(archiveResult.removedDirectory).toBe(true);

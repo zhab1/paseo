@@ -77,7 +77,9 @@ test.describe("Worktree restore", () => {
       throw new Error("Expected at least one archived-worktree agent");
     }
 
-    await archiveWorkspaceFromDaemon(worktreeClient, worktree.workspaceDirectory);
+    await archiveWorkspaceFromDaemon(worktreeClient, worktree.workspaceDirectory, {
+      scope: "worktree",
+    });
     await expectDirectoryPresence(worktree.workspaceDirectory, false);
 
     // Match the remote cloud-race record: workspace archived and absent, while
@@ -475,7 +477,7 @@ async function archiveCommittedWorkspace(
   worktree: { workspaceId: string; workspaceDirectory: string },
 ): Promise<void> {
   await archiveWorkspaceFromSidebar(page, worktree.workspaceId);
-  await expectDirectoryPresence(worktree.workspaceDirectory, false);
+  await expectDirectoryPresence(worktree.workspaceDirectory, true);
 }
 
 async function restoreCommittedWorkspace(page: Page, route: string): Promise<void> {

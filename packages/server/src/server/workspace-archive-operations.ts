@@ -26,7 +26,7 @@ interface PendingArchive {
 export type PendingRecoveryWaitResult = "none" | "settled" | "queued";
 
 type LaneEntry =
-  | ({ kind: "archiving"; force: boolean } & PendingArchive)
+  | ({ kind: "archiving"; force: boolean; removeBacking: boolean } & PendingArchive)
   | {
       kind: "restoring";
       pendingArchive: PendingArchive | null;
@@ -89,9 +89,15 @@ export class WorkspaceArchiveOperations {
     workspaceId: string,
     run: (signal: AbortSignal) => Promise<ArchiveResult>,
     force = false,
+    removeBacking = false,
   ): Promise<WorkspaceArchiveOutcome> {
     const current = this.lanes.get(workspaceId);
     if (current?.kind === "archiving") {
+      if (current.removeBacking !== removeBacking) {
+        return Promise.reject(
+          new Error("Archiving this workspace and removing its project cannot overlap."),
+        );
+      }
       if (current.force === force) return current.done;
       return Promise.reject(
         new Error("An archive with different force settings is already running."),
@@ -111,7 +117,7 @@ export class WorkspaceArchiveOperations {
         return { kind: "canceled", archivedAt: error.archivedAt };
       }
     })();
-    this.claim(workspaceId, { kind: "archiving", force, controller, done });
+    this.claim(workspaceId, { kind: "archiving", force, removeBacking, controller, done });
     return done;
   }
 

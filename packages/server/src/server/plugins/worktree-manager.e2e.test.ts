@@ -3,6 +3,7 @@ import { chmod, mkdir, mkdtemp, readFile, realpath, rm, stat, writeFile } from "
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { CLIENT_CAPS } from "@getpaseo/protocol/client-capabilities";
 import { expect, test } from "vitest";
 import { createGitFixture } from "../../test-utils/git-fixture.js";
 import { DaemonClient } from "../test-utils/daemon-client.js";
@@ -146,6 +147,10 @@ process.exit(1);
   return scriptPath;
 }
 
+function removeWorktree(client: DaemonClient, worktreePath: string, force = false) {
+  return client.archivePaseoWorktree({ worktreePath, scope: "worktree", force });
+}
+
 test("plugin-examples/worktrunk manages create, before-hook chaining, archive with kept-commits, and restore across daemon restarts", async () => {
   const root = await mkdtemp(path.join(tmpdir(), "paseo-worktrunk-example-"));
   const repository = await createRepo(path.join(root, "repo"));
@@ -269,14 +274,14 @@ export default function contribute(server) {
     expect(await readFile(path.join(retriedAfterPath, ".wt-hook-ran"), "utf8")).toBe("pre-start");
 
     // Archive delegates removal to `wt remove` (run from repoRoot) AFTER Paseo writes refs/paseo/kept-commits/*.
-    const retained = await client.archiveWorkspace(workspaceId);
+    const retained = await removeWorktree(client, worktreePath);
     expect(retained).toMatchObject({
       error: null,
       removedDirectory: false,
       directoryLeftBehind: { path: worktreePath },
     });
     expect((await stat(worktreePath)).isDirectory()).toBe(true);
-    const archived = await client.archiveWorkspace(workspaceId, undefined, { force: true });
+    const archived = await removeWorktree(client, worktreePath, true);
     expect(archived.error).toBeNull();
     await expect(stat(worktreePath)).rejects.toMatchObject({ code: "ENOENT" });
 
@@ -471,7 +476,7 @@ export default function contribute(server) {
     const managedPath = managed.workspace!.workspaceDirectory;
     await client.disablePlugin("custom-manager");
 
-    const archived = await client.archiveWorkspace(managed.workspace!.id);
+    const archived = await removeWorktree(client, managedPath);
     expect(archived.error).toBeNull();
     await expect(stat(managedPath)).rejects.toMatchObject({ code: "ENOENT" });
 
@@ -486,7 +491,7 @@ export default function contribute(server) {
     expect(git(managedPath, ["branch", "--show-current"])).toBe("survive-disable");
     // Re-enabling the plugin must not route removal of a Git-restored worktree back to the plugin.
     await client.enablePlugin("custom-manager");
-    await client.archiveWorkspace(managed.workspace!.id);
+    await removeWorktree(client, managedPath);
     await expect(stat(managedPath)).rejects.toMatchObject({ code: "ENOENT" });
 
     const events = (await readFile(eventsFile, "utf8"))
@@ -715,7 +720,7 @@ export default function contribute(server) {
       expect(created.error).toBeNull();
       const worktreePath = created.workspace!.workspaceDirectory;
 
-      const archived = await client.archiveWorkspace(created.workspace!.id);
+      const archived = await removeWorktree(client, worktreePath);
       expect(archived.error).toBeNull();
       expect((await stat(worktreePath)).isDirectory()).toBe(true);
     }
@@ -815,14 +820,14 @@ test("untrusted workspaces pass untrusted=true to worktree manager remove and re
     client = new DaemonClient({ url: `ws://127.0.0.1:${daemon.port}/ws` });
     await client.connect();
 
-    const retained = await client.archiveWorkspace(workspaceId);
+    const retained = await removeWorktree(client, worktreePath);
     expect(retained).toMatchObject({
       error: null,
       removedDirectory: false,
       directoryLeftBehind: { path: worktreePath },
     });
     expect((await stat(worktreePath)).isDirectory()).toBe(true);
-    const archived = await client.archiveWorkspace(workspaceId, undefined, { force: true });
+    const archived = await removeWorktree(client, worktreePath, true);
     expect(archived.error).toBeNull();
     await expect(stat(worktreePath)).rejects.toMatchObject({ code: "ENOENT" });
 
@@ -860,7 +865,7 @@ test("untrusted workspaces pass untrusted=true to worktree manager remove and re
     expect((await client.archiveWorkspace(workspaceId)).error).toBeNull();
     expect((await stat(worktreePath)).isDirectory()).toBe(true);
 
-    expect((await client.archiveWorkspace(siblingId, undefined, { force: true })).error).toBeNull();
+    expect((await removeWorktree(client, worktreePath, true)).error).toBeNull();
     await expect(stat(worktreePath)).rejects.toMatchObject({ code: "ENOENT" });
 
     await client.restoreWorkspace(siblingId);
@@ -965,7 +970,7 @@ export default function contribute(server) {
     const workspaceId = created.workspace!.id;
     const worktreePath = created.workspace!.workspaceDirectory;
 
-    const archived = await client1.archiveWorkspace(workspaceId);
+    const archived = await removeWorktree(client1, worktreePath);
     expect(archived.error).toBeNull();
     await expect(stat(worktreePath)).rejects.toMatchObject({ code: "ENOENT" });
 
@@ -1217,10 +1222,10 @@ export default function contribute(server) {
     await client.restoreWorkspace(secondWorkspaceId);
     expect((await stat(worktreePath)).isDirectory()).toBe(true);
 
-    // Re-enable the plugin and archive both workspaces: neither should invoke the former manager's remove.
+    // Re-enable the plugin, archive one workspace and remove the worktree: neither should invoke the former manager's remove.
     await client.enablePlugin("owner-tracking-manager");
     expect((await client.archiveWorkspace(firstWorkspaceId)).error).toBeNull();
-    expect((await client.archiveWorkspace(secondWorkspaceId)).error).toBeNull();
+    expect((await removeWorktree(client, worktreePath)).error).toBeNull();
     await expect(stat(worktreePath)).rejects.toMatchObject({ code: "ENOENT" });
     await expect(readFile(removeCallsFile, "utf8")).rejects.toMatchObject({ code: "ENOENT" });
   } finally {
@@ -1230,7 +1235,7 @@ export default function contribute(server) {
   }
 }, 60_000);
 
-test("undo after a restore queued behind a running archive still cancels before checkout removal", async () => {
+test("undo after a restore queued behind a running project removal still cancels before checkout removal", async () => {
   const root = await mkdtemp(path.join(tmpdir(), "paseo-worktree-restore-undo-race-"));
   const repository = await createRepo(path.join(root, "repo"));
   const teardownStartedMarker = path.join(root, "teardown-started");
@@ -1259,7 +1264,10 @@ while (!existsSync(${JSON.stringify(releaseTeardownMarker)})) {
   git(repository, ["commit", "-m", "add teardown hook"]);
 
   const daemon = await createTestPaseoDaemon();
-  const client1 = new DaemonClient({ url: `ws://127.0.0.1:${daemon.port}/ws` });
+  const client1 = new DaemonClient({
+    url: `ws://127.0.0.1:${daemon.port}/ws`,
+    capabilities: { [CLIENT_CAPS.workspaceArchiveWarnings]: true },
+  });
   const client2 = new DaemonClient({ url: `ws://127.0.0.1:${daemon.port}/ws` });
   try {
     await Promise.all([client1.connect(), client2.connect()]);
@@ -1272,7 +1280,9 @@ while (!existsSync(${JSON.stringify(releaseTeardownMarker)})) {
     const uncommittedFile = path.join(worktreePath, "uncommitted.txt");
     await writeFile(uncommittedFile, "keep-me");
 
-    const archivePromise = client1.archiveWorkspace(workspaceId);
+    const removal = expect(
+      client1.removeProject(created.workspace!.projectId!, { force: true }),
+    ).rejects.toThrow("was undone");
     await expect
       .poll(
         () =>
@@ -1291,9 +1301,7 @@ while (!existsSync(${JSON.stringify(releaseTeardownMarker)})) {
     await new Promise((resolve) => setTimeout(resolve, 100));
 
     await writeFile(releaseTeardownMarker, "go");
-    const archiveResult = await archivePromise;
-    expect(archiveResult.canceled).toBe(true);
-    await Promise.all([restorePromise, undoPromise]);
+    await Promise.all([removal, restorePromise, undoPromise]);
 
     expect(await readFile(uncommittedFile, "utf8")).toBe("keep-me");
   } finally {
@@ -1425,7 +1433,7 @@ async function addNestedGitContent(checkout: string, dependency: string, middle:
   expect((await stat(path.join(checkout, "middle", "leaf", "README.md"))).isFile()).toBe(true);
 }
 
-test("built-in archive removes the worktree with dependency clones and recursive submodules", async () => {
+test("built-in worktree archive removes the worktree with dependency clones and recursive submodules", async () => {
   const root = await mkdtemp(path.join(tmpdir(), "paseo-built-in-archive-"));
   const daemon = await createTestPaseoDaemon();
   const client = new DaemonClient({ url: `ws://127.0.0.1:${daemon.port}/ws` });
@@ -1444,9 +1452,7 @@ test("built-in archive removes the worktree with dependency clones and recursive
     const checkout = created.workspace!.workspaceDirectory;
     await addNestedGitContent(checkout, leaf, middle);
 
-    const archived = await client.archiveWorkspace(created.workspace!.id, undefined, {
-      force: true,
-    });
+    const archived = await removeWorktree(client, checkout, true);
     expect(archived.error).toBeNull();
     await expect(stat(checkout)).rejects.toMatchObject({ code: "ENOENT" });
     expect(git(repository, ["worktree", "list", "--porcelain"])).not.toContain(
@@ -1532,7 +1538,7 @@ export default function contribute(server) {
     const nestedArchiveFile = path.join(nestedArchivePath, "uncommitted.txt");
     await writeFile(nestedArchiveFile, "keep-archive-nested");
 
-    const archived = await client.archiveWorkspace(created.workspace!.id);
+    const archived = await removeWorktree(client, outerPath);
     expect(archived.error).toBeNull();
     expect(await readFile(nestedArchiveFile, "utf8")).toBe("keep-archive-nested");
     await expect(readFile(removeCallsFile, "utf8")).rejects.toMatchObject({ code: "ENOENT" });
@@ -1576,7 +1582,7 @@ export default function contribute(server) {
     const otherRepoDirtyFile = path.join(otherRepoNestedPath, "uncommitted.txt");
     await writeFile(otherRepoDirtyFile, "keep-repo-b");
 
-    const crossRepoArchived = await client.archiveWorkspace(crossRepoOuter.workspace!.id);
+    const crossRepoArchived = await removeWorktree(client, crossRepoOuterPath);
     expect(crossRepoArchived.error).toBeNull();
     expect(await readFile(otherRepoDirtyFile, "utf8")).toBe("keep-repo-b");
     await expect(readFile(removeCallsFile, "utf8")).rejects.toMatchObject({ code: "ENOENT" });
@@ -1591,9 +1597,7 @@ export default function contribute(server) {
     const checkout = managed.workspace!.workspaceDirectory;
     await addNestedGitContent(checkout, otherRepo, middle);
 
-    const archivedWithContent = await client.archiveWorkspace(managed.workspace!.id, undefined, {
-      force: true,
-    });
+    const archivedWithContent = await removeWorktree(client, checkout, true);
     expect(archivedWithContent.error).toBeNull();
     expect(path.normalize((await readFile(removeCallsFile, "utf8")).trim())).toBe(
       path.normalize(checkout),

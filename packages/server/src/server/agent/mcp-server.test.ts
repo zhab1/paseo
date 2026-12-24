@@ -2786,8 +2786,7 @@ describe("create_agent MCP tool", () => {
       });
 
       expect(workspaceGitService.getSnapshot).not.toHaveBeenCalled();
-      expect(workspaceGitService.invalidateWorktrees).toHaveBeenCalledTimes(1);
-      expect(workspaceGitService.scheduleRefreshForCwd).toHaveBeenCalledWith(repoDir);
+      await expect(access(createdWorktreePath)).resolves.toBeUndefined();
       expect(archiveWorkspaceRecord).toHaveBeenCalledWith(
         "ws-archive-tool-worktree",
         expect.any(String),
@@ -3018,9 +3017,9 @@ describe("create_agent MCP tool", () => {
 
       expect(archived.structuredContent).toMatchObject({
         workspaceId: "ws-mcp-blocked",
-        removedDirectory: true,
+        removedDirectory: false,
       });
-      await expect(access(worktreePath)).rejects.toThrow();
+      await expect(access(worktreePath)).resolves.toBeUndefined();
       await expect(access(markerPath)).rejects.toThrow();
     } finally {
       await removeTempDir(tempDir);

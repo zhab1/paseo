@@ -13,10 +13,12 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, test, vi } from "vitest";
 
+import { writePaseoWorktreeMetadata } from "../../utils/worktree-metadata.js";
 import { createWorktree } from "../../utils/worktree.js";
 import type { ForgeService } from "../../services/forge-service.js";
 import { createTestProjectConfigStore } from "../../test-utils/project-config-store.js";
 import { WorkspaceArchiveOperations } from "../workspace-archive-operations.js";
+import { WorkspaceAutomationBlockedError } from "../workspace-automation-gate.js";
 import type { ActiveWorkspaceRef, ArchiveDependencies } from "../workspace-archive-service.js";
 import {
   createWorkspaceArchive,
@@ -133,6 +135,85 @@ function createDeps(input: {
   };
 }
 
+/**
+ * A worktree with one workspace in each of `directories`. Every directory has a teardown that
+ * records its own path.
+ */
+async function createWorktreeWithTeardowns(input: {
+  directories: string[];
+  exitCode?: number;
+  worktreeManagerPluginId?: string;
+}) {
+  const { repoDir, paseoHome } = createGitRepo();
+  const script = [
+    "const { PASEO_SOURCE_CHECKOUT_PATH: source, PASEO_WORKTREE_PATH: root } = process.env",
+    "const directory = require('path').relative(root, process.cwd()) || '.'",
+    "require('fs').appendFileSync(source + '/teardown.log', directory + ' ')",
+    `process.exit(${input.exitCode ?? 0})`,
+  ].join("; ");
+  const config = JSON.stringify({ worktree: { teardown: [`node -e "${script}"`] } });
+  for (const directory of input.directories) {
+    mkdirSync(path.join(repoDir, directory), { recursive: true });
+    writeFileSync(path.join(repoDir, directory, "paseo.json"), config);
+  }
+  execFileSync("git", ["add", "."], { cwd: repoDir, stdio: "pipe" });
+  execFileSync("git", ["-c", "commit.gpgsign=false", "commit", "-m", "teardown"], {
+    cwd: repoDir,
+    stdio: "pipe",
+  });
+  const { worktreePath } = await createWorktree({
+    cwd: repoDir,
+    worktreeSlug: "kept",
+    paseoHome,
+    source: { kind: "branch-off", branchName: "kept", baseBranch: "main" },
+  });
+  if (input.worktreeManagerPluginId) {
+    await writePaseoWorktreeMetadata(worktreePath, {
+      baseRefName: "main",
+      worktreeManagerPluginId: input.worktreeManagerPluginId,
+    });
+  }
+  const { deps } = createDeps({
+    paseoHome,
+    activeWorkspaces: input.directories.map((directory, index) => ({
+      workspaceId: `wks_${index}`,
+      cwd: path.join(worktreePath, directory),
+      kind: "worktree",
+      worktreeRoot: worktreePath,
+      isPaseoOwnedWorktree: true,
+      mainRepoRoot: repoDir,
+      worktreeManagerPluginId: input.worktreeManagerPluginId ?? null,
+    })),
+  });
+  const engine = createWorkspaceArchive(deps);
+  const teardownLog = path.join(repoDir, "teardown.log");
+  return {
+    deps,
+    worktreePath,
+    archiveWorkspace: (index: number) =>
+      engine.archive({
+        scope: { kind: "workspace", workspaceId: `wks_${index}` },
+        requestId: `req-archive-${index}`,
+      }),
+    removeWorktree: () =>
+      engine.archive({
+        scope: { kind: "worktree", targetPath: worktreePath },
+        requestId: "req-remove",
+      }),
+    removeProjectWith: async (...indexes: number[]) =>
+      engine.archiveSet({
+        workspaces: (await deps.listActiveWorkspaces()).filter((workspace) =>
+          indexes.some((index) => workspace.workspaceId === `wks_${index}`),
+        ),
+        requestId: "req-project-removal",
+      }),
+    teardowns: () =>
+      existsSync(teardownLog)
+        ? readFileSync(teardownLog, "utf8").split(" ").filter(Boolean).sort()
+        : [],
+  };
+}
+
 describe("formatArchiveWarningsSummary", () => {
   test("names the plugin that reported the first warning and counts the rest", () => {
     expect(
@@ -150,6 +231,67 @@ describe("formatArchiveWarningsSummary", () => {
 });
 
 describe("WorkspaceArchive safety engine", () => {
+  test.each([false, true])(
+    "archiving a workspace leaves its worktree exactly as it was (force: %s)",
+    async (force) => {
+      const { repoDir, paseoHome } = createGitRepo();
+      const git = (cwd: string, ...args: string[]) =>
+        execFileSync("git", ["-c", "commit.gpgsign=false", ...args], { cwd, encoding: "utf8" });
+      const teardownLog = path.join(repoDir, "teardown.log");
+      const teardown = `node -e "require('fs').writeFileSync('${teardownLog}', 'ran')"`;
+      writeFileSync(path.join(repoDir, "paseo.json"), JSON.stringify({ worktree: { teardown } }));
+      writeFileSync(path.join(repoDir, ".gitignore"), "ignored/\n");
+      git(repoDir, "add", ".");
+      git(repoDir, "commit", "-m", "teardown and ignore rules");
+      const { worktreePath } = await createWorktree({
+        cwd: repoDir,
+        worktreeSlug: "kept-wt",
+        paseoHome,
+        source: { kind: "branch-off", branchName: "kept-wt", baseBranch: "main" },
+      });
+      mkdirSync(path.join(worktreePath, "ignored"));
+      const files = ["README.md", "staged.txt", "untracked.txt", "ignored/data.txt"];
+      for (const file of files) writeFileSync(path.join(worktreePath, file), `${file}\n`);
+      git(worktreePath, "add", "staged.txt");
+      const snapshot = () => ({
+        files: files.map((file) => readFileSync(path.join(worktreePath, file), "utf8")),
+        head: git(worktreePath, "rev-parse", "HEAD"),
+        index: git(worktreePath, "ls-files", "--stage"),
+        status: git(worktreePath, "status", "--porcelain", "--ignored"),
+        worktrees: git(repoDir, "worktree", "list", "--porcelain"),
+      });
+      const before = snapshot();
+      const { deps } = createDeps({
+        paseoHome,
+        activeWorkspaces: [
+          {
+            workspaceId: "wks_kept",
+            cwd: worktreePath,
+            kind: "worktree",
+            worktreeRoot: worktreePath,
+            isPaseoOwnedWorktree: true,
+            mainRepoRoot: repoDir,
+          },
+        ],
+      });
+
+      const result = await createWorkspaceArchive(deps).archive({
+        scope: { kind: "workspace", workspaceId: "wks_kept" },
+        force,
+        requestId: "req-kept",
+      });
+
+      expect(result).toMatchObject({
+        status: "archived",
+        archivedWorkspaceIds: ["wks_kept"],
+        removedDirectory: false,
+      });
+      expect(result).not.toHaveProperty("directoryLeftBehind");
+      expect(snapshot()).toEqual(before);
+      expect(existsSync(teardownLog)).toBe(false);
+    },
+  );
+
   test("blocks non-forced archive on a dirty worktree with zero mutations", async () => {
     const { repoDir, paseoHome } = createGitRepo();
     const worktree = await createWorktree({
@@ -178,6 +320,7 @@ describe("WorkspaceArchive safety engine", () => {
 
     const result = await archive.archive({
       scope: { kind: "workspace", workspaceId: "wks_dirty" },
+      removeBacking: true,
       requestId: "req-dirty",
     });
 
@@ -229,6 +372,7 @@ describe("WorkspaceArchive safety engine", () => {
 
     const result = await archive.archive({
       scope: { kind: "workspace", workspaceId: "wks_unpushed" },
+      removeBacking: true,
       requestId: "req-unpushed",
     });
     expect(result).toMatchObject({
@@ -451,6 +595,7 @@ describe("WorkspaceArchive safety engine", () => {
     // Archiving the first sibling succeeds without warning and keeps the worktree.
     const first = await archive.archive({
       scope: { kind: "workspace", workspaceId: "wks_a" },
+      removeBacking: true,
       requestId: "req-a",
     });
     expect(first).toMatchObject({ status: "archived", removedDirectory: false });
@@ -459,6 +604,7 @@ describe("WorkspaceArchive safety engine", () => {
     // Archiving the second (last) sibling now blocks on uncommitted changes.
     const second = await archive.archive({
       scope: { kind: "workspace", workspaceId: "wks_b" },
+      removeBacking: true,
       requestId: "req-b",
     });
     expect(second).toMatchObject({
@@ -618,6 +764,7 @@ describe("WorkspaceArchive safety engine", () => {
 
     const result = await archive.archive({
       scope: { kind: "workspace", workspaceId: "wks_compat" },
+      removeBacking: true,
       skipBuiltInChecks: true,
       requestId: "req-compat",
     });
@@ -667,6 +814,7 @@ describe("WorkspaceArchive safety engine", () => {
 
     const result = await archive.archive({
       scope: { kind: "workspace", workspaceId: "wks_td" },
+      removeBacking: true,
       requestId: "req-td",
     });
 
@@ -680,6 +828,80 @@ describe("WorkspaceArchive safety engine", () => {
       },
     });
     expect(existsSync(worktree.worktreePath)).toBe(true);
+  });
+
+  test("removing a worktree runs the teardown that archiving its workspaces skipped", async () => {
+    const worktree = await createWorktreeWithTeardowns({ directories: [".", "app", "gone"] });
+    for (const index of [0, 1, 2]) await worktree.archiveWorkspace(index);
+    rmSync(path.join(worktree.worktreePath, "gone"), { recursive: true });
+    execFileSync("git", ["-c", "commit.gpgsign=false", "commit", "-am", "remove gone"], {
+      cwd: worktree.worktreePath,
+      stdio: "pipe",
+    });
+    expect(worktree.teardowns()).toEqual([]);
+
+    expect(await worktree.removeWorktree()).toMatchObject({ removedDirectory: true });
+    expect(existsSync(worktree.worktreePath)).toBe(false);
+    expect(worktree.teardowns()).toEqual([".", "app"]);
+  });
+
+  test("a failed skipped teardown keeps the worktree until it is removed again", async () => {
+    const worktree = await createWorktreeWithTeardowns({ directories: ["."], exitCode: 1 });
+    await worktree.archiveWorkspace(0);
+
+    expect(await worktree.removeWorktree()).toMatchObject({
+      removedDirectory: false,
+      directoryLeftBehind: { path: worktree.worktreePath },
+    });
+    expect(existsSync(worktree.worktreePath)).toBe(true);
+    expect(await worktree.removeWorktree()).toMatchObject({ removedDirectory: true });
+    expect(worktree.teardowns()).toEqual(["."]);
+  });
+
+  test("removing a worktree never runs the teardown of an untrusted archived workspace", async () => {
+    const worktree = await createWorktreeWithTeardowns({ directories: ["."] });
+    worktree.deps.assertWorkspaceAutomationAllowed = async () => {
+      throw new WorkspaceAutomationBlockedError({
+        kind: "change_request",
+        forge: "github",
+        number: 1,
+        headRepository: "someone/fork",
+      });
+    };
+    await worktree.archiveWorkspace(0);
+
+    expect(await worktree.removeWorktree()).toMatchObject({ removedDirectory: true });
+    expect(worktree.teardowns()).toEqual([]);
+  });
+
+  test("removing the last project on a shared worktree runs each teardown once", async () => {
+    const worktree = await createWorktreeWithTeardowns({ directories: ["app", "app", ".", "lib"] });
+    await worktree.archiveWorkspace(0);
+
+    expect(await worktree.removeProjectWith(1)).toMatchObject({ status: "archived" });
+    expect(existsSync(worktree.worktreePath)).toBe(true);
+    expect(worktree.teardowns()).toEqual([]);
+
+    expect(await worktree.removeProjectWith(2, 3)).toMatchObject({ status: "archived" });
+    expect(existsSync(worktree.worktreePath)).toBe(false);
+    expect(worktree.teardowns()).toEqual([".", "app", "lib"]);
+  });
+
+  test("removing a worktree uses its worktree manager when only a subproject was archived", async () => {
+    const worktree = await createWorktreeWithTeardowns({
+      directories: ["app"],
+      worktreeManagerPluginId: "plugin.worktree",
+    });
+    const removeWorktree = vi.fn(async () => {
+      rmSync(worktree.worktreePath, { recursive: true, force: true });
+      return { pluginId: "plugin.worktree" };
+    });
+    worktree.deps.worktreeManagers = { removeWorktree };
+    await worktree.archiveWorkspace(0);
+    expect(removeWorktree).not.toHaveBeenCalled();
+
+    expect(await worktree.removeWorktree()).toMatchObject({ removedDirectory: true });
+    expect(removeWorktree).toHaveBeenCalledTimes(1);
   });
 
   test("does not forward archive cancellation signal into plugin worktree disposal once past checkpoint", async () => {
@@ -715,6 +937,7 @@ describe("WorkspaceArchive safety engine", () => {
 
     const result = await archive.archive({
       scope: { kind: "workspace", workspaceId: "wks_plugin_dispose" },
+      removeBacking: true,
       requestId: "req-plugin-dispose",
       signal: controller.signal,
     });
@@ -762,6 +985,7 @@ describe("WorkspaceArchive safety engine", () => {
       ]);
       const result = await archive.archive({
         scope: { kind: "workspace", workspaceId: workspace.workspaceId },
+        removeBacking: true,
         requestId: "req-empty",
       });
 
@@ -797,6 +1021,7 @@ describe("WorkspaceArchive safety engine", () => {
       ]);
       const result = await archive.archive({
         scope: { kind: "workspace", workspaceId: workspace.workspaceId },
+        removeBacking: true,
         requestId: "req-nested-active",
         force: true,
       });
@@ -836,6 +1061,7 @@ describe("WorkspaceArchive safety engine", () => {
         ]);
         const result = await archive.archive({
           scope: { kind: "workspace", workspaceId: workspace.workspaceId },
+          removeBacking: true,
           requestId: "req-nonempty",
         });
 
@@ -872,6 +1098,7 @@ describe("WorkspaceArchive safety engine", () => {
 
       const result = await createWorkspaceArchive(deps).archive({
         scope: { kind: "workspace", workspaceId: workspace.workspaceId },
+        removeBacking: true,
         force: true,
         requestId: "req-force",
       });
@@ -890,6 +1117,7 @@ describe("WorkspaceArchive safety engine", () => {
 
       const result = await createWorkspaceArchive(deps).archive({
         scope: { kind: "workspace", workspaceId: workspace.workspaceId },
+        removeBacking: true,
         requestId: "req-toctou",
       });
 
@@ -908,6 +1136,7 @@ describe("WorkspaceArchive safety engine", () => {
 
       const result = await createWorkspaceArchive(deps).archive({
         scope: { kind: "workspace", workspaceId: workspace.workspaceId },
+        removeBacking: true,
         skipBuiltInChecks: true,
         requestId: "req-legacy",
       });
@@ -965,6 +1194,7 @@ describe("WorkspaceArchive safety engine", () => {
       for (const workspace of workspaces) {
         const result = await archive.archive({
           scope: { kind: "workspace", workspaceId: workspace.workspaceId },
+          removeBacking: true,
           force: true,
           requestId: `req-${workspace.workspaceId}`,
         });
@@ -1080,6 +1310,7 @@ describe("WorkspaceArchive safety engine", () => {
     ]);
     const result = await archive.archive({
       scope: { kind: "workspace", workspaceId: outerWorktree.workspaceId },
+      removeBacking: true,
       force: true,
       requestId: "req-builtin-nested",
     });
@@ -1135,12 +1366,14 @@ describe("WorkspaceArchive safety engine", () => {
     // Start archiving child first, pause mid-archive, then start archiving enclosing managed parent.
     const childArchive = archive.archive({
       scope: { kind: "workspace", workspaceId: childWorkspace.workspaceId },
+      removeBacking: true,
       requestId: "req-child",
     });
     await childPaused;
 
     const parentArchive = archive.archive({
       scope: { kind: "workspace", workspaceId: parentWorkspace.workspaceId },
+      removeBacking: true,
       force: true,
       requestId: "req-parent",
     });
@@ -1184,6 +1417,7 @@ describe("WorkspaceArchive safety engine", () => {
     const archive = createWorkspaceArchive(deps);
     const result = await archive.archive({
       scope: { kind: "workspace", workspaceId: workspace.workspaceId },
+      removeBacking: true,
       requestId: "req-post-dispose",
     });
 
@@ -1248,6 +1482,7 @@ describe("WorkspaceArchive safety engine", () => {
     const archive = createWorkspaceArchive(deps);
     const result = await archive.archive({
       scope: { kind: "workspace", workspaceId: workspace.workspaceId },
+      removeBacking: true,
       requestId: "req-failed-dispose",
     });
 

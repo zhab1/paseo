@@ -303,6 +303,9 @@ const archive = defineRpc({
   output: z.unknown(),
 });
 export default function contribute(server) {
+  server.addHook("workspace.archive.before", async () => ({
+    warnings: [{ code: "preview.live", message: "Preview is live." }],
+  }));
   server.handle(archive, ({ workspaceId, force }, { paseo }) =>
     paseo.workspaces.archive(workspaceId, { force }),
   );
@@ -316,13 +319,12 @@ export default function contribute(server) {
   mkdirSync(path.join(directory, "src"));
   writeFileSync(path.join(directory, "src", "app.ts"), "keep\n");
 
-  // The plugin's connection advertises archive warnings, so it gets the built-in checks.
   const blocked = (await client.invokePluginRpc("archiver", "archive", {
     workspaceId,
     force: false,
   })) as { archivedAt: string | null; warnings?: Array<{ code?: string }> };
   expect(blocked.archivedAt).toBeNull();
-  expect(blocked.warnings?.map((warning) => warning.code)).toEqual(["directory.not_empty"]);
+  expect(blocked.warnings?.map((warning) => warning.code)).toEqual(["preview.live"]);
   expect(await activeWorkspaceIds(client)).toContain(workspaceId);
 
   const forced = (await client.invokePluginRpc("archiver", "archive", {
