@@ -22,6 +22,7 @@ import {
 const cleanupPaths: string[] = [];
 
 afterEach(() => {
+  vi.unstubAllEnvs();
   for (const target of cleanupPaths.splice(0)) {
     rmSync(target, { recursive: true, force: true });
   }
@@ -185,6 +186,7 @@ test("auto-archive self-releases once and later cancellation waits harmlessly", 
 });
 
 test("failed create cleanup skips teardown commands for an unapproved cross-repository checkout", async () => {
+  vi.stubEnv("PASEO_ARCHIVE_DELETES_DIRECTORY", undefined);
   const { dispatch, marker, createdWorktree, archived, assertWorkspaceAutomationAllowed } =
     await createUntrustedWorktreeFixture("failed-create-untrusted", "failed-create-teardown.log");
 

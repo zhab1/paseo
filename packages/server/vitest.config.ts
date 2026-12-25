@@ -14,6 +14,8 @@ export default defineConfig({
     // Fake-timer suites freeze p-throttle's clock, so a real per-second cap deadlocks them.
     env: {
       PASEO_GIT_MAX_PROCESSES_PER_SECOND: "10000",
+      // The archive suites cover deletion. The kept-directory default has its own test.
+      PASEO_ARCHIVE_DELETES_DIRECTORY: "1",
     },
     testTimeout: 30000,
     hookTimeout: 60000,

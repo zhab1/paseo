@@ -14,6 +14,7 @@ import path from "node:path";
 import { afterEach, describe, expect, test, vi } from "vitest";
 
 import { createWorktree } from "../../utils/worktree.js";
+import { readPaseoWorktreeMetadata } from "../../utils/worktree-metadata.js";
 import type { ForgeService } from "../../services/forge-service.js";
 import { createTestProjectConfigStore } from "../../test-utils/project-config-store.js";
 import { WorkspaceArchiveOperations } from "../workspace-archive-operations.js";
@@ -28,6 +29,7 @@ import {
 const tempDirs: string[] = [];
 
 afterEach(() => {
+  vi.unstubAllEnvs();
   for (const dir of tempDirs.splice(0)) {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -150,6 +152,108 @@ describe("formatArchiveWarningsSummary", () => {
 });
 
 describe("WorkspaceArchive safety engine", () => {
+  test.each([false, true])(
+    "archiving keeps the worktree and every file until the worktree is removed (force: %s)",
+    async (force) => {
+      vi.stubEnv("PASEO_ARCHIVE_DELETES_DIRECTORY", undefined);
+      const { repoDir, paseoHome } = createGitRepo();
+      writeFileSync(
+        path.join(repoDir, "paseo.json"),
+        JSON.stringify({ worktree: { teardown: ['node -e "process.exit(1)"'] } }),
+      );
+      writeFileSync(path.join(repoDir, ".gitignore"), "ignored.txt\n");
+      execFileSync("git", ["add", "."], { cwd: repoDir, stdio: "pipe" });
+      execFileSync("git", ["-c", "commit.gpgsign=false", "commit", "-m", "config"], {
+        cwd: repoDir,
+        stdio: "pipe",
+      });
+      const { worktreePath } = await createWorktree({
+        cwd: repoDir,
+        worktreeSlug: "kept-wt",
+        paseoHome,
+        source: { kind: "branch-off", branchName: "kept-wt", baseBranch: "main" },
+      });
+      for (const file of ["README.md", "untracked.txt", "ignored.txt"]) {
+        writeFileSync(path.join(worktreePath, file), "keep\n");
+      }
+      const workspace: ActiveWorkspaceRef = {
+        workspaceId: "wks_kept",
+        cwd: worktreePath,
+        kind: "worktree",
+        worktreeRoot: worktreePath,
+        isPaseoOwnedWorktree: true,
+        mainRepoRoot: repoDir,
+      };
+      const { deps } = createDeps({ paseoHome, activeWorkspaces: [workspace] });
+      const archive = createWorkspaceArchive(deps);
+
+      expect(await archive.inspect(["wks_kept"])).toEqual([
+        { workspaceId: "wks_kept", warnings: [], error: null },
+      ]);
+      const result = await archive.archive({
+        scope: { kind: "workspace", workspaceId: "wks_kept" },
+        force,
+        requestId: "req-kept",
+      });
+
+      expect(result).toMatchObject({
+        status: "archived",
+        archivedWorkspaceIds: ["wks_kept"],
+        removedDirectory: false,
+      });
+      expect(result).not.toHaveProperty("directoryLeftBehind");
+      for (const file of ["README.md", "untracked.txt", "ignored.txt"]) {
+        expect(readFileSync(path.join(worktreePath, file), "utf8")).toBe("keep\n");
+      }
+
+      const removal = { scope: { kind: "worktree" as const, targetPath: worktreePath } };
+      expect(await archive.archive({ ...removal, requestId: "req-warn" })).toMatchObject({
+        status: "blocked",
+        warnings: [{ code: "worktree.uncommitted_changes" }],
+      });
+      expect(
+        await archive.archive({ ...removal, force: true, requestId: "req-remove" }),
+      ).toMatchObject({ status: "archived", removedDirectory: true });
+      expect(existsSync(worktreePath)).toBe(false);
+    },
+  );
+
+  test("a kept checkout stays blocked when only its workspace record says it is untrusted", async () => {
+    vi.stubEnv("PASEO_ARCHIVE_DELETES_DIRECTORY", undefined);
+    const { repoDir, paseoHome } = createGitRepo();
+    const { worktreePath } = await createWorktree({
+      cwd: repoDir,
+      worktreeSlug: "untrusted-wt",
+      paseoHome,
+      source: { kind: "branch-off", branchName: "untrusted-wt", baseBranch: "main" },
+    });
+    const untrustedSource = {
+      kind: "change_request" as const,
+      forge: "github",
+      number: 99,
+      headRepository: "contributor/paseo",
+    };
+    const workspace: ActiveWorkspaceRef = {
+      workspaceId: "wks_untrusted",
+      cwd: worktreePath,
+      kind: "worktree",
+      worktreeRoot: worktreePath,
+      isPaseoOwnedWorktree: true,
+      mainRepoRoot: repoDir,
+      untrustedSource,
+    };
+    const { deps } = createDeps({ paseoHome, activeWorkspaces: [workspace] });
+
+    await createWorkspaceArchive(deps).archive({
+      scope: { kind: "workspace", workspaceId: "wks_untrusted" },
+      requestId: "req-untrusted",
+    });
+
+    expect((await readPaseoWorktreeMetadata(worktreePath))?.untrustedSource).toEqual(
+      untrustedSource,
+    );
+  });
+
   test("blocks non-forced archive on a dirty worktree with zero mutations", async () => {
     const { repoDir, paseoHome } = createGitRepo();
     const worktree = await createWorktree({
