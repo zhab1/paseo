@@ -158,7 +158,7 @@ describe("WorkspaceArchive safety engine", () => {
       const { repoDir, paseoHome } = createGitRepo();
       writeFileSync(
         path.join(repoDir, "paseo.json"),
-        JSON.stringify({ worktree: { teardown: ["node -e \"process.exit(1)\""] } }),
+        JSON.stringify({ worktree: { teardown: ['node -e "process.exit(1)"'] } }),
       );
       writeFileSync(path.join(repoDir, ".gitignore"), "ignored.txt\n");
       execFileSync("git", ["add", "."], { cwd: repoDir, stdio: "pipe" });
