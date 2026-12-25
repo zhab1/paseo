@@ -183,6 +183,14 @@ export function orderWorkspacesDeepestPathFirst<T extends { cwd: string }>(
   });
 }
 
+/**
+ * Archiving a workspace keeps its directory. Only removing the worktree itself deletes it.
+ * PASEO_ARCHIVE_DELETES_DIRECTORY=1 restores deletion after the last workspace is archived.
+ */
+function removesDirectory(scope: ArchiveScope["kind"]): boolean {
+  return scope === "worktree" || process.env.PASEO_ARCHIVE_DELETES_DIRECTORY === "1";
+}
+
 export function createWorkspaceArchive(
   dependencies: ArchiveDependencies,
   options: WorkspaceArchiveOptions = {},
@@ -244,6 +252,7 @@ export function createWorkspaceArchive(
         const descriptor = await resolveWorkspaceBackingDescriptor(record, dependencies);
         const { backing } = createBackingFromDescriptor(descriptor, dependencies);
         const willDispose =
+          removesDirectory("workspace") &&
           backing.ownedByPaseo &&
           (await isBackingUnreferenced(activeWorkspaces, backing.path, inspectedSet, dependencies));
         const warnings = await runArchiveChecks(
@@ -286,6 +295,7 @@ export function createWorkspaceArchive(
       // Run the safety check phase inside the lane and backing gate before any mutation.
       if (!request.force) {
         const willDispose =
+          removesDirectory(request.scope.kind) &&
           target.backing !== null &&
           target.backing.ownedByPaseo &&
           (await isBackingUnreferenced(
@@ -354,7 +364,7 @@ export function createWorkspaceArchive(
         );
         checkpoint();
 
-        if (target.backing !== null) {
+        if (removesDirectory(request.scope.kind) && target.backing !== null) {
           const removal = await disposeBackingAfterRecordArchive({
             backing: target.backing,
             dependencies,
