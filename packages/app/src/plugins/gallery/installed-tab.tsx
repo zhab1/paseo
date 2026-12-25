@@ -22,6 +22,7 @@ import {
   listingAuthorAvatar,
   listingText,
   shortRevision,
+  updateVersion,
 } from "./listing";
 import {
   pluginExceptions,
@@ -108,16 +109,11 @@ function installedMeta({ plugin, copies }: PluginAcrossHosts, listing: PluginLis
   return version ? `${listingAuthor(listing)} · ${version}` : listingAuthor(listing);
 }
 
-function updateTarget({ update }: HostCopy): string | undefined {
-  const target = update?.target;
-  return target?.kind === "npm" ? target.version : target?.commit.slice(0, 7);
-}
-
 /** "1.1.0 → 1.2.0 · mac-mini": the versions where the hosts agree, and where the update goes. */
 function useUpdateMeta(gallery: PluginGallery, copies: readonly HostCopy[]) {
   const { t } = useTranslation();
   const from = shared(copies, ({ update }) => shortRevision(update?.current?.currentRevision));
-  const to = shared(copies, updateTarget);
+  const to = shared(copies, ({ update }) => updateVersion(update));
   const parts = [from && to ? `${from} → ${to}` : to];
   if (gallery.scope.kind === "all")
     parts.push(
@@ -203,7 +199,7 @@ function InstalledRow({ copy, ...props }: EntryRowProps & { copy: HostCopy }) {
       <Switch
         value={plugin.enabled}
         onValueChange={toggle}
-        disabled={run.progress !== null}
+        disabled={run.progress !== null || !copy.host.canManage}
         accessibilityLabel={`${row.name}: ${t(
           plugin.enabled ? "settings.plugins.actions.disable" : "settings.plugins.actions.enable",
         )}`}
@@ -215,12 +211,13 @@ function InstalledRow({ copy, ...props }: EntryRowProps & { copy: HostCopy }) {
 function useExceptionNotes(entry: PluginAcrossHosts): PluginRowNote[] {
   const { t } = useTranslation();
   const where = useWhere();
-  const { failed, off, offEverywhere } = pluginExceptions(entry);
+  const { failed, disabled, disabledEverywhere } = pluginExceptions(entry);
   const notes: PluginRowNote[] = [];
-  if (offEverywhere) notes.push({ text: t("settings.plugins.gallery.hosts.off"), tone: "muted" });
-  else if (off.length > 0)
+  if (disabledEverywhere)
+    notes.push({ text: t("settings.plugins.gallery.hosts.disabled"), tone: "muted" });
+  else if (disabled.length > 0)
     notes.push({
-      text: t("settings.plugins.gallery.hosts.offOn", { where: where(off) }),
+      text: t("settings.plugins.gallery.hosts.disabledOn", { where: where(disabled) }),
       tone: "muted",
     });
   if (failed.length > 0)
@@ -231,7 +228,7 @@ function useExceptionNotes(entry: PluginAcrossHosts): PluginRowNote[] {
   return notes;
 }
 
-/** A plugin across every host: the hosts it is on, and the ones where it is off or failed. */
+/** A plugin across every host: the hosts it is on, and the ones where it is disabled or failed. */
 function InstalledEverywhereRow({
   onInstall,
   ...props
@@ -368,7 +365,8 @@ export function InstalledTab({
   /** One host's directory by listing ID, for icons and authors. Empty until it loads. */
   directory: { serverId: string; listings: ReadonlyMap<string, PluginListing> };
   query: string;
-  onBrowse(): void;
+  /** Absent when no shown host can install from the directory. */
+  onBrowse?(): void;
   /** Asks before installing. */
   onInstall(target: InstallTarget): void;
   onPrepareOpen(listingId: string | undefined): void;
@@ -491,7 +489,7 @@ export function InstalledTab({
                   ? t("settings.plugins.gallery.empty.noMatches")
                   : t("settings.plugins.states.empty")}
               </Text>
-              {normalizedQuery ? null : (
+              {normalizedQuery || !onBrowse ? null : (
                 <Button variant="outline" onPress={onBrowse}>
                   {t("settings.plugins.gallery.actions.browse")}
                 </Button>
