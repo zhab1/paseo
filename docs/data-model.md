@@ -30,9 +30,9 @@ An explicit base selection is stored in the checkout's Git-directory Paseo metad
 mirrored to `baseBranch` in every workspace record sharing that checkout. The record keeps
 recovery possible after the checkout metadata is deleted. A newly opened workspace inherits
 the checkout's selected base; separate worktrees keep separate bases.
-Workspace archive runs lifecycle teardown from the exact `cwd` but removes only the backing
-`worktreeRoot` after its last active reference disappears. Worktree recovery recreates that backing
-checkout from `mainRepoRoot`, then restores the relative path from `worktreeRoot` to `cwd`.
+Workspace archive keeps the directory and runs no teardown. Removing the worktree runs lifecycle
+teardown from the exact `cwd` of each active workspace and deletes only the backing `worktreeRoot`.
+Worktree recovery recreates a deleted backing checkout from `mainRepoRoot`, then restores the relative path from `worktreeRoot` to `cwd`.
 
 Paseo persists most stores as JSON files. Agent records, workspaces, agent timelines, agent message queues, and creation and message receipts live in the [daemon database](#daemon-database). JSON data is validated at runtime with Zod schemas. Most JSON stores write atomically (write to temp file, then rename); a few still use plain `writeFile` — see each section. JSON stores have no schema-versioning/migration framework — schemas rely on optional fields with defaults for forward compatibility, with a small amount of inline normalization in `persisted-config.ts` for legacy provider/speech entries.
 
@@ -620,7 +620,7 @@ A workspace is a specific working directory within a project, or a standalone Pa
 | `worktreeRoot`                 | `string \| null`                                             | Backing checkout/worktree root. May differ from `cwd` for exact subprojects and remains persisted after the worktree is deleted so restore can reproduce the placement.                       |
 | `baseBranch`                   | `string \| null`                                             | Current base retained across archive and restore. Explicit selections and branch-off creation store exact refs; older records may store branch names. Null means no recorded base.            |
 | `isPaseoOwnedWorktree`         | `boolean`                                                    | Whether Paseo owns and may remove/recreate the backing `worktreeRoot`                                                                                                                         |
-| `isPaseoOwnedDirectory`        | `boolean`                                                    | Whether Paseo allocated `$PASEO_HOME/workspaces/<workspaceId>` for a projectless workspace. Archiving deletes that folder and Restore recreates it empty                                      |
+| `isPaseoOwnedDirectory`        | `boolean`                                                    | Whether Paseo allocated `$PASEO_HOME/workspaces/<workspaceId>` for a projectless workspace. Archiving keeps that folder                                                                       |
 | `mainRepoRoot`                 | `string \| null`                                             | Main repository root for worktree checkouts, independent of both exact `cwd` and backing `worktreeRoot`                                                                                       |
 | `createdAt`                    | `string` (ISO 8601)                                          |                                                                                                                                                                                               |
 | `updatedAt`                    | `string` (ISO 8601)                                          |                                                                                                                                                                                               |

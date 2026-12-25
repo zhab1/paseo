@@ -168,7 +168,7 @@ export class CreateAgentLifecycleDispatch {
 
     const result = await this.dependencies.workspaceArchive.archive({
       scope: { kind: "workspace", workspaceId: createdWorktree.workspace.workspaceId },
-      ...(options.agentId ? { actorAgentId: options.agentId } : {}),
+      ...(options.agentId ? { actorAgentId: options.agentId } : { rollbackCreatedCheckout: true }),
       requestId: randomUUID(),
     });
     if (result.status === "blocked") {

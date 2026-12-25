@@ -210,6 +210,8 @@ export default async function globalSetup() {
   }
   const repoRoot = path.resolve(__dirname, "../../../..");
   await loadHarnessEnvironment(repoRoot);
+  // The archive specs cover deletion. Daemons keep the directory by default.
+  process.env.PASEO_ARCHIVE_DELETES_DIRECTORY = "1";
 
   const staticWebDir = process.env.E2E_WEB_DIST_DIR?.trim();
   if (staticWebDir) {

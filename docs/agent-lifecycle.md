@@ -352,6 +352,9 @@ hides the row by the latest local intent, so a late remove or upsert from a supe
 does not flip it back. Tabs and layout are purged only once the undo window closes with the
 archive committed.
 
+Archiving keeps the directory. The next paragraph applies only when the daemon runs with
+`PASEO_ARCHIVE_DELETES_DIRECTORY=1`.
+
 A workspace with no project owns its folder, `$PASEO_HOME/workspaces/<workspaceId>`, and archiving
 it deletes that folder. An empty folder goes silently and Restore or Undo recreates it, always
 before the record is unarchived: the reconciler archives an active managed workspace whose folder

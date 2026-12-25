@@ -14,6 +14,7 @@ import path from "node:path";
 import { afterEach, describe, expect, test, vi } from "vitest";
 
 import { createWorktree } from "../../utils/worktree.js";
+import { readPaseoWorktreeMetadata } from "../../utils/worktree-metadata.js";
 import type { ForgeService } from "../../services/forge-service.js";
 import { createTestProjectConfigStore } from "../../test-utils/project-config-store.js";
 import { WorkspaceArchiveOperations } from "../workspace-archive-operations.js";
@@ -216,6 +217,42 @@ describe("WorkspaceArchive safety engine", () => {
       expect(existsSync(worktreePath)).toBe(false);
     },
   );
+
+  test("a kept checkout stays blocked when only its workspace record says it is untrusted", async () => {
+    vi.stubEnv("PASEO_ARCHIVE_DELETES_DIRECTORY", undefined);
+    const { repoDir, paseoHome } = createGitRepo();
+    const { worktreePath } = await createWorktree({
+      cwd: repoDir,
+      worktreeSlug: "untrusted-wt",
+      paseoHome,
+      source: { kind: "branch-off", branchName: "untrusted-wt", baseBranch: "main" },
+    });
+    const untrustedSource = {
+      kind: "change_request" as const,
+      forge: "github",
+      number: 99,
+      headRepository: "contributor/paseo",
+    };
+    const workspace: ActiveWorkspaceRef = {
+      workspaceId: "wks_untrusted",
+      cwd: worktreePath,
+      kind: "worktree",
+      worktreeRoot: worktreePath,
+      isPaseoOwnedWorktree: true,
+      mainRepoRoot: repoDir,
+      untrustedSource,
+    };
+    const { deps } = createDeps({ paseoHome, activeWorkspaces: [workspace] });
+
+    await createWorkspaceArchive(deps).archive({
+      scope: { kind: "workspace", workspaceId: "wks_untrusted" },
+      requestId: "req-untrusted",
+    });
+
+    expect((await readPaseoWorktreeMetadata(worktreePath))?.untrustedSource).toEqual(
+      untrustedSource,
+    );
+  });
 
   test("blocks non-forced archive on a dirty worktree with zero mutations", async () => {
     const { repoDir, paseoHome } = createGitRepo();

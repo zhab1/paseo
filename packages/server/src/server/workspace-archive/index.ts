@@ -4,6 +4,7 @@ import type { WorkspaceArchiveWarning } from "@getpaseo/protocol/messages";
 
 import { createRealpathAwarePathMatcher } from "../../utils/path.js";
 import { runWithGitCommandPriority } from "../../utils/run-git-command.js";
+import { setPaseoWorktreeUntrustedSource } from "../../utils/worktree-metadata.js";
 import {
   archiveWorkspaceContents,
   WorkspaceArchiveCanceledError,
@@ -82,6 +83,8 @@ export interface WorkspaceArchiveRequest {
   // COMPAT(workspaceArchiveWarnings): added in v0.22.0, remove after 2027-06-15 once client floor >= v0.22.0.
   // Clients without workspace_archive_warnings skip built-in checks and rely on non-forced backing.dispose.
   skipBuiltInChecks?: boolean;
+  /** Deletes the directory too, to undo a workspace creation that failed. */
+  rollbackCreatedCheckout?: boolean;
 }
 
 export interface WorkspaceArchiveOptions {
@@ -135,6 +138,7 @@ export type WorkspaceArchiveFactory = (dependencies: ArchiveDependencies) => Wor
 
 interface ResolvedArchiveTarget {
   backing: WorkspaceBacking | null;
+  untrustedSource?: UntrustedWorkspaceSource | null;
   teardownTargets: Array<{ workspaceId: string; cwd: string }>;
   checkoutWorkspaceIds: string[];
   setupWorkspaceIds: string[];
@@ -183,12 +187,9 @@ export function orderWorkspacesDeepestPathFirst<T extends { cwd: string }>(
   });
 }
 
-/**
- * Archiving a workspace keeps its directory. Only removing the worktree itself deletes it.
- * PASEO_ARCHIVE_DELETES_DIRECTORY=1 restores deletion after the last workspace is archived.
- */
-function removesDirectory(scope: ArchiveScope["kind"]): boolean {
-  return scope === "worktree" || process.env.PASEO_ARCHIVE_DELETES_DIRECTORY === "1";
+/** Opt-in to delete a directory once its last workspace is archived. By default it is kept. */
+function archiveDeletesDirectory(): boolean {
+  return process.env.PASEO_ARCHIVE_DELETES_DIRECTORY === "1";
 }
 
 export function createWorkspaceArchive(
@@ -252,7 +253,7 @@ export function createWorkspaceArchive(
         const descriptor = await resolveWorkspaceBackingDescriptor(record, dependencies);
         const { backing } = createBackingFromDescriptor(descriptor, dependencies);
         const willDispose =
-          removesDirectory("workspace") &&
+          archiveDeletesDirectory() &&
           backing.ownedByPaseo &&
           (await isBackingUnreferenced(activeWorkspaces, backing.path, inspectedSet, dependencies));
         const warnings = await runArchiveChecks(
@@ -287,6 +288,11 @@ export function createWorkspaceArchive(
 
     checkpoint();
 
+    const removesDirectory =
+      request.scope.kind === "worktree" ||
+      request.rollbackCreatedCheckout === true ||
+      archiveDeletesDirectory();
+
     const runArchive = async (): Promise<WorkspaceArchiveRunResult> => {
       checkpoint();
       const target = await resolveArchiveTarget(dependencies, request.scope);
@@ -295,7 +301,7 @@ export function createWorkspaceArchive(
       // Run the safety check phase inside the lane and backing gate before any mutation.
       if (!request.force) {
         const willDispose =
-          removesDirectory(request.scope.kind) &&
+          removesDirectory &&
           target.backing !== null &&
           target.backing.ownedByPaseo &&
           (await isBackingUnreferenced(
@@ -364,7 +370,7 @@ export function createWorkspaceArchive(
         );
         checkpoint();
 
-        if (removesDirectory(request.scope.kind) && target.backing !== null) {
+        if (removesDirectory && target.backing !== null) {
           const removal = await disposeBackingAfterRecordArchive({
             backing: target.backing,
             dependencies,
@@ -379,6 +385,11 @@ export function createWorkspaceArchive(
           });
           removedDirectory = removal.removedDirectory;
           directoryLeftBehind = removal.directoryLeftBehind;
+        } else if (target.backing?.ownedByPaseo && target.untrustedSource) {
+          // Keeps scripts blocked when the kept checkout is opened again, as disposal does.
+          await setPaseoWorktreeUntrustedSource(target.backing.path, target.untrustedSource).catch(
+            () => false,
+          );
         }
 
         return {
@@ -661,18 +672,17 @@ async function resolveArchiveTarget(
         ...activeOnCheckout.map((workspace) => workspace.workspaceId),
       ]),
     );
+    const untrustedSource = firstUntrustedSource(
+      isArchived ? null : descriptor.untrustedSource,
+      activeOnCheckout,
+    );
     const { backing } = createBackingFromDescriptor(
-      {
-        ...descriptor,
-        untrustedSource: firstUntrustedSource(
-          isArchived ? null : descriptor.untrustedSource,
-          activeOnCheckout,
-        ),
-      },
+      { ...descriptor, untrustedSource },
       dependencies,
     );
     return {
       backing,
+      untrustedSource,
       teardownTargets: isArchived ? [] : [{ workspaceId, cwd: record.cwd }],
       checkoutWorkspaceIds,
       setupWorkspaceIds: [workspaceId],
